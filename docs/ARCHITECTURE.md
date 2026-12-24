@@ -398,11 +398,11 @@ tests/                     unit tests (pure, no I/O) and integration tests (data
 notebooks/equity/          parameters, explanations and displays - no logic; numbered folder.position
   1_data_ingestion/        1.1 initial load, 1.2 refresh, 1.3 filing text
   2_index_replication/     2.1 S&P 500, 2.2 FTSE All-Share, 2.3 India 500 (derived by rule) against the Nifty
-  3_investment_strategies/ 3.1 long-only, 3.2 long-only extra signals, 3.3 long-only learned value, 3.4 long-short,
-                           3.5 S&P 500 GARP and QGARP, 3.6 QGARP, 3.7 revised long-only (specified before
-                           it ran; docs/STRATEGY_REVIEW.md), 3.8 every strategy in every market (US, UK, India);
-                           us/, uk/, india/: the seven strategies (3.1-3.7's headline versions) in each market alone,
-                           2004 to the end of 2026 with no hold-out (markets.full_configs)
+  3_investment_strategies/ us/, uk/, india/: 3.1 multi-factor long-only, 3.2 with earnings surprise, 3.3 with learned
+                           value, 3.4 long-short, 3.5 GARP rules, 3.6 QGARP, 3.7 revised long-only (specified before
+                           it ran; docs/STRATEGY_REVIEW.md), one notebook each per market, 2004 to the end of 2026
+                           with no hold-out (markets.full_configs); strategies_across_markets (3.8): every strategy
+                           in every market side by side, then the hold-out
   4_portfolio_analytics/   4.1 factor dashboard, 4.2 risk model, 4.3 stock screen
   5_machine_learning/      docs/ML4T_PLAN.md: 5.1 research protocol, 5.2 features, 5.3 linear models, 5.4 gradient
                            boosting, 5.5 ML strategies, 5.6 strategy assessment, 5.7 latent factors, 5.8 deep
