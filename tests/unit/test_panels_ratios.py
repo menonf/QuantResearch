@@ -447,16 +447,18 @@ def test_a_london_universe_is_in_pounds_without_its_trusts_and_pays_stamp_duty(t
     )
     table(
         "core.issuer",
-        pd.DataFrame({"issuer_id": [1, 2, 3, 4], "incorporation_country": ["GB", "JE", "GB", "IE"], "name": "x"}),
+        pd.DataFrame(
+            {"issuer_id": [1, 2, 3, 4, 5], "incorporation_country": ["GB", "JE", "GB", "IE", "IN"], "name": "x"}
+        ),
     )
     table(
         "core.listing",
         pd.DataFrame(
             {
-                "listing_id": [10, 20, 30, 40, 50],
-                "issuer_id": [1, 2, 3, 4, 1],
-                "instrument_type": ["equity", "equity", "fund", "equity", "equity"],
-                "exchange_mic": ["XLON", "XLON", "XLON", "XLON", "XNYS"],
+                "listing_id": [10, 20, 30, 40, 50, 60],
+                "issuer_id": [1, 2, 3, 4, 1, 5],
+                "instrument_type": ["equity", "equity", "fund", "equity", "equity", "equity"],
+                "exchange_mic": ["XLON", "XLON", "XLON", "XLON", "XNYS", "XNSE"],
             }
         ),
     )
@@ -465,9 +467,9 @@ def test_a_london_universe_is_in_pounds_without_its_trusts_and_pays_stamp_duty(t
     with pytest.raises(CurrencyError):
         universe_currency(cache, pd.Series([1, 2]))  # one universe, one currency
     assert operating_companies(cache, pd.Series([10, 20, 30])) == {10, 20}  # the investment trust is left out
-    duty = stamp_duty(cache, pd.Index([10, 20, 30, 40, 50]))
-    # UK 0.5%, Ireland 1%; Jersey none; the same company's New York listing none
-    assert duty.to_dict() == {10: 50.0, 30: 50.0, 40: 100.0}
+    duty = stamp_duty(cache, pd.Index([10, 20, 30, 40, 50, 60]))
+    # UK 0.5%, Ireland 1%; Jersey none; the same company's New York listing none; any NSE purchase 0.015 %
+    assert duty.to_dict() == {10: 50.0, 30: 50.0, 40: 100.0, 60: 1.5}
 
 
 def test_a_dividend_declared_abroad_is_read_in_the_universes_currency() -> None:

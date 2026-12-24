@@ -20,8 +20,11 @@ from equity_research.pipelines.load_estimates import STEPS as STEPS_E
 from equity_research.pipelines.load_estimates import load_estimates
 from equity_research.pipelines.load_lseg import load_lseg
 from equity_research.pipelines.refresh import written
+from equity_research.quality.audit import audit
+from equity_research.quality.checks import by_name
 from research_core.data.db import engine as db_engine
 from research_core.data.db import migrate
+from research_core.data.quality import run_checks
 from research_core.settings import get_settings
 
 pytestmark = pytest.mark.integration
@@ -342,9 +345,15 @@ def test_a_refresh_asks_prices_by_the_call_and_a_window_without_events_is_fine(s
     assert refreshed["prices"]["requests"] == 2
     assert client.lseg_requests == client.requests + 3  # 4 levels in one history: 3 more than one request
 
+    # members and splits are replayed once prices and counts are in, as a build does them: from the raw zone
+    assert refreshed["universe_after_prices"]["requests"] == 0
+    assert refreshed["actions_after_shares"]["requests"] == 0
+
     repeat = FakeLseg()
     again = load_lseg(scratch, start=START, end=END, since=since, client=cast(LsegClient, repeat))
     assert again["complete"] and repeat.requests == 0  # a rerun the same day reads every answer back
+    changes = written(again)  # and, the replays having seen the refresh's prices, writes nothing
+    assert changes[["inserted", "updated"]].to_numpy().sum() == 0, changes.to_string()
 
 
 class FakeEstimates(FakeLseg):
@@ -691,3 +700,342 @@ def test_london_loads_beside_new_york_without_touching_it(scratch: Engine) -> No
     twice = load_lseg(scratch, start=START, end=END, since=since, client=cast(LsegClient, repeat), market="UK")
     assert twice["complete"] and repeat.requests == 0
     assert written(twice)[["inserted", "updated"]].to_numpy().sum() == 0, written(twice).to_string()
+
+
+# ---------------------------------------------------------------- India
+IN_LISTED = {"RELI.NS": "INE002A01018", "INFY.NS": "INE009A01021", "ASPN.NS": "INE021A01026"}
+IN_RETIRED = {"HDFC.NS^B24": "INE001A01036", "ASPO.NS^A24": "INE021A01018", "OLDX.NS^A07": "INE999Z01011"}
+IN_TICKERS = {"RELI.NS": "RELIANCE", "INFY.NS": "INFY", "ASPN.NS": "ASIANPAINT"}
+#: Asian Paints under an older RIC, until a symbol change that coincided with its face-value split (a new ISIN)
+IN_LIFE = {
+    "ASPO.NS^A24": ("2023-06-01", "2024-01-10"),
+    "ASPN.NS": ("2024-01-11", END),
+    "HDFC.NS^B24": ("2023-06-01", "2024-02-09"),
+}
+IN_HISTORY_START = "2023-06-01"  # half a year of prices before the start: the rule needs 126 trading days
+IN_BONUS = ("RELI.NS", "2024-02-15")  # a 1:1 bonus issue: the official close halves
+IN_LEVELS = {".NIFTY100", ".NIMI150", ".NISM250", ".NIF500TRI", ".NIFTY500"}
+IN_PERMID = {"RELI.NS": 1, "INFY.NS": 2, "ASPN.NS": 3, "ASPO.NS^A24": 3, "HDFC.NS^B24": 4, "OLDX.NS^A07": 5}
+
+
+class FakeIndia(FakeLseg):
+    """LSEG's India answers: a screen, a search, official closes in rupees, quarters. A US or London RIC fails the test.
+
+    ``adjusted``: a refresh's ``TR.PriceClose`` of these RICs comes back adjusted (as for a capital change since).
+    """
+
+    def __init__(self, throttle_after: int | None = None, adjusted: Sequence[str] = ()) -> None:
+        super().__init__(throttle_after)
+        self.adjusted = set(adjusted)
+        self.histories: list[str] = []
+
+    @staticmethod
+    def _india(universe: Sequence[str]) -> list[str]:
+        rics = list(universe)
+        foreign = [r for r in rics if not (".NS" in r or r in IN_LEVELS or r in {"INR=", f.IN_SCREEN})]
+        assert not foreign, f"an India load asked for {foreign}"
+        return rics
+
+    @staticmethod
+    def _official(ric: str, day: pd.Timestamp) -> float:
+        base = {"RELI.NS": 2000.0, "INFY.NS": 1500.0, "ASPN.NS": 3000.0, "ASPO.NS^A24": 3000.0}.get(ric, 2500.0)
+        return base / 2 if ric == IN_BONUS[0] and day >= pd.Timestamp(IN_BONUS[1]) else base
+
+    def search(self, view: str, select: str, filter_: str, top: int) -> pd.DataFrame:
+        self._count()
+        assert "AssetState eq 'DC'" in filter_ and view == f.IN_SEARCH_VIEW
+        rows = [*IN_RETIRED.items(), ("HDFCau.NS^B24", "INE001A01036")]  # an auction book of HDFC's: not a line
+        return pd.DataFrame(
+            {
+                "RIC": [r for r, _ in rows],
+                "IssueISIN": [i for _, i in rows],
+                "TickerSymbol": ["HDFC" if r.startswith("HDFC") else "" for r, _ in rows],
+                "DTSubjectName": [r.split(".")[0] for r, _ in rows],
+            }
+        )
+
+    def get_data(  # noqa: PLR0911 - one answer per kind of request
+        self, universe: Sequence[str], fields_: Sequence[str], params: dict[str, Any] | None = None
+    ) -> pd.DataFrame:
+        rics = self._india(universe)
+        p = params or {}
+        if fields_ == f.IN_SCREEN_FIELDS:
+            self._count()
+            listed = [*IN_LISTED.items(), ("NIFTYBEES.NS", "INF204KB14I2")]  # an ETF: not an ordinary share
+            return pd.DataFrame(
+                {
+                    "Instrument": [r for r, _ in listed],
+                    "ISIN": [i for _, i in listed],
+                    "Exchange Ticker": [IN_TICKERS.get(r, "ETF") for r, _ in listed],
+                    "Company Common Name": [r for r, _ in listed],
+                    "Instrument Type Code": ["ORD"] * len(listed),
+                }
+            )
+        if fields_ == f.IN_CAP_FIELDS:
+            self._count()
+            ends = pd.date_range(p["SDate"], p["EDate"], freq="BME")
+            rows = [
+                {"Instrument": r, "Company Market Cap": 1e12 * (1 + sum(map(ord, r)) % 7), "Date": d}
+                for r in rics
+                for d in ends
+                if r != "OLDX.NS^A07" and d <= pd.Timestamp(IN_LIFE.get(r, ("", END))[1]) + pd.offsets.MonthEnd(0)
+            ]
+            return pd.DataFrame(rows, columns=["Instrument", "Company Market Cap", "Date"])
+        if fields_ == f.INSTRUMENT_FIELDS:
+            self._count()
+            share = [not r.startswith(".") for r in rics]
+            return pd.DataFrame(
+                {
+                    "Instrument": rics,
+                    "Company Common Name": [r if s else "" for r, s in zip(rics, share, strict=True)],
+                    "ISIN": [{**IN_LISTED, **IN_RETIRED}.get(r, "") for r in rics],
+                    "SEDOL": "",
+                    "CUSIP": "",
+                    "Exchange Country Code": ["IN" if s else "" for s in share],
+                    "Exchange Ticker": [IN_TICKERS.get(r, "") for r in rics],  # none for a retired RIC
+                }
+            )
+        if fields_ == f.UK_COMPANY_FIELDS:
+            self._count()
+            return pd.DataFrame(
+                {
+                    "Instrument": rics,
+                    "Organization PermID": [5_000_000 + IN_PERMID.get(r, 0) for r in rics],
+                    "Country ISO Code of Incorporation": "IN",
+                    "TRBC Industry Name": "Banks",
+                }
+            )
+        if fields_ == f.ISIN_HISTORY_FIELDS:
+            self._count()
+            history = pd.DataFrame(
+                {
+                    "Instrument": ["ASPN.NS", "ASPN.NS", "RELI.NS"],
+                    "ISIN": ["INE021A01018", "INE021A01026", "INE002A01018"],
+                    "Date": ["1998-08-04", "2024-01-11", "1995-01-02"],
+                }
+            )
+            return history[history["Instrument"].isin(rics)]
+        if fields_ == f.DIVIDEND_CURRENCY_FIELDS:
+            self._count()
+            dividends = pd.DataFrame(
+                {
+                    "Instrument": ["INFY.NS"],
+                    "Dividend Ex Date": ["2024-02-08"],
+                    "Gross Dividend Amount": [18.0],
+                    "Dividend Type": ["Interim"],
+                    "Currency": ["INR"],
+                }
+            )
+            return _within(dividends[dividends["Instrument"].isin(rics)], "Dividend Ex Date", params)
+        if fields_ == f.UK_CAPITAL_CHANGE_FIELDS:
+            self._count()
+            changes = pd.DataFrame(
+                {"Instrument": [IN_BONUS[0]], "Capital Change Ex Date": [IN_BONUS[1]], "Adjustment Factor": [0.5]}
+            )
+            return _within(changes[changes["Instrument"].isin(rics)], "Capital Change Ex Date", params)
+        if fields_ == f.UK_STATEMENT_FIELDS:
+            self._count()
+            yearly = p.get("Frq") == "FY"
+            assert yearly or p.get("Frq") == "FQ", p  # India's quarters, not London's half-years
+            quarters = ["2023-06-30", "2023-09-30", "2023-12-31", "2024-03-31"]
+            statements = [
+                {
+                    "Instrument": r,
+                    "Period End Date": e,
+                    **{col: None for col, _, _ in f.UK_STATEMENT_ITEMS.values()},
+                    "Revenue from Business Activities - Total": 460.0 if yearly else 100.0,
+                    "Total Assets": 1000.0,
+                    "Original Announcement Date Time": (pd.Timestamp(e) + pd.Timedelta(days=20)).isoformat(),
+                }
+                for r in rics
+                if r in IN_LISTED
+                for e in (["2024-03-31"] if yearly else quarters)
+            ]
+            return pd.DataFrame(statements)
+        if fields_ == f.DAILY_FIELDS:  # a refresh: TR.PriceClose - adjusted for RICs with a capital change since
+            rows = []
+            for r in rics:
+                first, last = IN_LIFE.get(r, (IN_HISTORY_START, END))
+                for d in pd.bdate_range(max(p["SDate"], first), min(p["EDate"], last)):
+                    close = self._official(r, d) / (2 if r in self.adjusted else 1)
+                    rows.append({"Instrument": r, "Date": d, "Price Close": close, "Volume": 1000})
+            self._count()
+            return pd.DataFrame(rows, columns=["Instrument", "Date", "Price Close", "Volume"])
+        return super().get_data(rics, fields_, params)
+
+    def get_history(self, universe: Sequence[str], fields_: Sequence[str], start: str, end: str) -> pd.DataFrame:
+        rics = self._india(universe)
+        self._count(len(rics))
+        self.histories += rics
+        if list(fields_) == f.FX_HISTORY_FIELDS:
+            days = pd.bdate_range(max(start, IN_HISTORY_START), min(end, END))
+            return pd.DataFrame({"Instrument": "INR=", "Date": days, "MID_PRICE": 83.0})
+        rows = []
+        for r in rics:
+            first, last = IN_LIFE.get(r, (IN_HISTORY_START, END))
+            for d in pd.bdate_range(max(start, first), min(end, last)):
+                px = self._official(r, d)
+                rows.append({"Instrument": r, "Date": d, **{k: (px if k != "ACVOL_UNS" else 1000) for k in fields_}})
+        return pd.DataFrame(rows, columns=["Instrument", "Date", *fields_])
+
+
+def test_india_loads_beside_new_york_and_london_without_touching_them(
+    scratch: Engine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # India's reads by listing go a chunk at a time (SQL Server's 2,100 parameters): two a chunk splits its four
+    monkeypatch.setattr("equity_research.pipelines.load_lseg.ID_CHUNK", 2)
+    load_lseg(scratch, start=START, end=END, client=cast(LsegClient, FakeLseg()))  # New York, landed before
+    load_lseg(scratch, start=START, end=END, client=cast(LsegClient, FakeLondon()), market="UK")
+    others = (
+        "SELECT COUNT(*) FROM equity.index_membership m JOIN core.vendor v ON v.vendor_id = m.vendor_id "
+        "WHERE v.vendor_code = 'refinitiv'"
+    )
+    held = _count(scratch, others), _count(scratch, "SELECT COUNT(*) FROM equity.price_bar")
+    done = load_lseg(scratch, start=START, end=END, client=cast(LsegClient, FakeIndia()), market="IN")
+    assert done["complete"], done
+    assert done["discover"]["candidates"] == 5  # every RIC with a value: the ETF, the auction book and OLDX are not
+    assert done["universe_after_prices"]["requests"] == 0 and done["actions_after_shares"]["requests"] == 0
+    with scratch.connect() as c:
+
+        def rows(sql: str) -> list[Any]:
+            return [tuple(r) for r in c.execute(sa.text(sql)).all()]
+
+        india = rows(
+            "SELECT l.listing_id, l.currency, COUNT(*) FROM core.listing l JOIN core.identifier i "
+            "ON i.entity_type = 'listing' AND i.entity_id = l.listing_id AND i.id_type = 'RIC' "
+            "WHERE l.exchange_mic = 'XNSE' GROUP BY l.listing_id, l.currency"
+        )
+        assert len(india) == 4 and {r[1] for r in india} == {"INR"}  # Asian Paints: one line, two RICs
+        assert sorted(r[2] for r in india) == [1, 1, 1, 2]
+        isins = rows(
+            "SELECT i.value, i.valid_from, i.valid_to FROM core.identifier i JOIN core.identifier r "
+            "ON r.entity_id = i.entity_id AND r.entity_type = 'listing' AND r.id_type = 'RIC' AND r.value = 'ASPN.NS' "
+            "WHERE i.entity_type = 'listing' AND i.id_type = 'ISIN' ORDER BY i.valid_from"
+        )
+        assert isins == [
+            ("INE021A01018", dt.date(1900, 1, 1), dt.date(2024, 1, 11)),
+            ("INE021A01026", dt.date(2024, 1, 11), None),
+        ]
+        tickers = rows(
+            "SELECT value, market, valid_from, valid_to FROM core.identifier "
+            "WHERE id_type = 'TICKER' AND market = 'IN' ORDER BY value"
+        )
+        # the live lines' symbols as LSEG gives them; the retired line's from the search, dated over its life
+        assert tickers == [
+            ("ASIANPAINT", "IN", dt.date(1900, 1, 1), None),
+            ("HDFC", "IN", dt.date(2023, 6, 1), dt.date(2024, 2, 10)),
+            ("INFY", "IN", dt.date(1900, 1, 1), None),
+            ("RELIANCE", "IN", dt.date(1900, 1, 1), None),
+        ]
+        bonus = rows(
+            "SELECT a.ex_date, a.ratio FROM equity.corporate_action a JOIN core.identifier i ON i.entity_id = "
+            "a.listing_id AND i.entity_type = 'listing' AND i.id_type = 'RIC' AND i.value = 'RELI.NS' "
+            "WHERE a.action_type = 'split'"
+        )
+        assert bonus == [(dt.date(2024, 2, 15), 2.0)]  # confirmed by the official close
+        revenue = rows(
+            "SELECT period_type, COUNT(*), MAX(value), MIN(unit) FROM equity.financial_fact f "
+            "JOIN core.listing l ON l.issuer_id = f.issuer_id WHERE l.exchange_mic = 'XNSE' AND f.item = 'revenue' "
+            "AND l.listing_id = (SELECT MIN(entity_id) FROM core.identifier "
+            "WHERE id_type = 'RIC' AND value = 'INFY.NS') "
+            "GROUP BY period_type ORDER BY period_type"
+        )
+        assert revenue == [("FY", 1, 460.0, "INR"), ("Q", 3, 100.0, "INR")]  # the fourth quarter is in the year
+        members = rows(
+            "SELECT d.code, r.value, m.start_date, m.end_date, v.vendor_code FROM equity.index_membership m "
+            "JOIN equity.index_definition d ON d.index_id = m.index_id JOIN core.vendor v ON v.vendor_id = m.vendor_id "
+            "JOIN core.identifier r ON r.entity_id = m.listing_id AND r.entity_type = 'listing' AND r.id_type = 'RIC' "
+            "AND CHARINDEX('^', r.value) = 0 WHERE v.vendor_code = 'repository' ORDER BY r.value"
+        )
+        # February's month end: HDFC stopped trading on the 9th - too few days traded to be eligible
+        assert members == [
+            ("IN100", "ASPN.NS", dt.date(2024, 3, 1), None, "repository"),
+            ("IN100", "INFY.NS", dt.date(2024, 3, 1), None, "repository"),
+            ("IN100", "RELI.NS", dt.date(2024, 3, 1), None, "repository"),
+        ]
+        rupee = rows("SELECT l.currency FROM core.listing l WHERE l.instrument_type = 'fx' AND l.currency = 'INR'")
+        assert rupee == [("INR",)]
+    assert _count(scratch, others) == held[0]  # New York's and London's memberships untouched
+
+    new_york, london = FakeLseg(), FakeLondon()
+    assert load_lseg(scratch, start=START, end=END, client=cast(LsegClient, new_york))["complete"]
+    assert load_lseg(scratch, start=START, end=END, client=cast(LsegClient, london), market="UK")["complete"]
+    assert new_york.requests == 0 and london.requests == 0  # their requests are described as before, and read back
+
+    # India's refresh: TR.PriceClose taken where it equals the stored official closes, else a history for that RIC
+    since = dt.date(2024, 3, 1)
+    refresh = FakeIndia(adjusted=["RELI.NS"])
+    refreshed = load_lseg(scratch, start=START, end=END, since=since, client=cast(LsegClient, refresh), market="IN")
+    assert refreshed["complete"], refreshed
+    assert refreshed["prices"]["refreshed_by_history"] == 1 and set(refresh.histories) >= {"RELI.NS"}
+    assert "INFY.NS" not in refresh.histories and "ASPO.NS^A24" not in refresh.histories
+    closes = rows_of(
+        scratch,
+        "SELECT DISTINCT p.[close] FROM equity.price_bar p JOIN core.identifier i ON i.entity_id = p.listing_id "
+        "AND i.entity_type = 'listing' AND i.id_type = 'RIC' AND i.value = 'RELI.NS' "
+        "WHERE p.trade_date >= '2024-03-01'",
+    )
+    assert closes == [(1000.0,)]  # the official close, not the adjusted one
+    repeat = FakeIndia(adjusted=["RELI.NS"])
+    twice = load_lseg(scratch, start=START, end=END, since=since, client=cast(LsegClient, repeat), market="IN")
+    assert twice["complete"] and repeat.requests == 0
+    assert written(twice)[["inserted", "updated"]].to_numpy().sum() == 0, written(twice).to_string()
+
+    _quality_rules_take_india(scratch)
+
+
+def _quality_rules_take_india(scratch: Engine) -> None:
+    """India's checks count its indices' short months and its unexplained moves (a bonus LSEG missed); the audit takes
+    India's accounts in rupees, and its weekend sessions where its shares and index levels traded (Diwali's Muhurat
+    session of Sunday 2023-11-12), while a weekend bar of a share alone is still found.
+    """
+    measured = {
+        r.name: r.value for r in run_checks(scratch, [by_name("in_universe_size"), by_name("in_unexplained_moves")])
+    }
+    # the fake's one month, March 2024: IN100 holds 3 shares, INMID150 and INSMALL250 none
+    assert measured == {"in_universe_size": 3.0, "in_unexplained_moves": 0.0}, measured
+    with scratch.begin() as c:  # INFY halves on 1 April with no action to explain it
+        c.execute(
+            sa.text(
+                "INSERT INTO equity.price_bar (listing_id, vendor_id, trade_date, [close], volume, currency, batch_id) "
+                "SELECT TOP 1 p.listing_id, p.vendor_id, '2024-04-01', p.[close] / 2, p.volume, p.currency, p.batch_id "
+                "FROM equity.price_bar p JOIN core.identifier i ON i.entity_id = p.listing_id "
+                "AND i.entity_type = 'listing' AND i.id_type = 'RIC' AND i.value = 'INFY.NS' ORDER BY p.trade_date DESC"
+            )
+        )
+    assert run_checks(scratch, [by_name("in_unexplained_moves")])[0].value == 1.0
+    weekend, units = (
+        "no bars on a weekend (India's: only in a session its shares and index levels traded)",
+        "units are shares or the currency of an index's accounts",
+    )
+
+    def bar_on(day: str, ric: str) -> None:
+        with scratch.begin() as c:
+            c.execute(
+                sa.text(
+                    "INSERT INTO equity.price_bar (listing_id, vendor_id, trade_date, [close], volume, currency, "
+                    "batch_id) SELECT TOP 1 p.listing_id, p.vendor_id, :day, p.[close], p.volume, p.currency, "
+                    "p.batch_id FROM equity.price_bar p JOIN core.identifier i ON i.entity_id = p.listing_id "
+                    "AND i.entity_type = 'listing' AND i.id_type = 'RIC' AND i.value = :ric"
+                ),
+                {"day": day, "ric": ric},
+            )
+
+    bar_on("2023-11-12", "INFY.NS")
+    bar_on("2023-11-12", ".NIFTY500")
+    planted = rows_of(
+        scratch,
+        "SELECT i.value, l.instrument_type, l.currency FROM equity.price_bar p JOIN core.listing l "
+        "ON l.listing_id = p.listing_id JOIN core.identifier i ON i.entity_id = p.listing_id "
+        "AND i.entity_type = 'listing' AND i.id_type = 'RIC' WHERE p.trade_date = '2023-11-12' ORDER BY i.value",
+    )
+    assert planted == [(".NIFTY500", "index", "INR"), ("INFY.NS", "equity", "INR")], planted
+    rules = audit(scratch).set_index("rule").loc[[weekend, units]]
+    assert rules["ok"].all(), rules.to_string()
+    bar_on("2023-11-18", "INFY.NS")
+    assert not audit(scratch).set_index("rule").loc[weekend, "ok"]
+
+
+def rows_of(engine: Engine, sql: str) -> list[Any]:
+    with engine.connect() as c:
+        return [tuple(r) for r in c.execute(sa.text(sql)).all()]

@@ -539,3 +539,8 @@ by migration with gates and audit rules, migrated in every local database (rule 
   recomputed: the same 14 configurations, so its trial count and deflated ratios are unchanged (rule 2 is about
   reusing a name, which this is not). The regression baseline is keyed by the family list, so it is to be retaken -
   as it already was for `revised_lo` and `revised_ls`.
+* 2026-12-11 - a fixed income notebook fitted the H0A0 credit factors with P2 and P3's models, and `linear.py` and
+  `boosting.py` were moved to `research_core/analytics/signals/` for it. Dropped on 2026-12-12 (the walk-forward
+  wanted was the engine backtest, fixed income notebook 3.2) and the move undone: the equity modules are as they
+  were. Its registry families stay in `quant_research_local`: `credit_walk_forward` (18 trials, runs 415-570) and
+  `credit_walk_forward_search` (120 trials, runs 295-552).

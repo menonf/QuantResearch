@@ -6,6 +6,7 @@
     data.analytics["oas_bp"]    # month end x bond: what was known of the bond on that day
     data.industry               # month end x bond: the provider's industry (level 3) of the bond's issuer that month
     data.until("2022-06-30")    # the index as a decision on that day could have read it
+    rows = bond_rows(cache, "H0A0")  # the same months as one row per month end and bond, ISIN and ticker beside
 
 Timing, as the provider's files have it: the row of month end *t* is the index **after** its rebalance on *t*. So
 ``weights.loc[t]`` is what the index holds during month *t+1*, while ``total_returns.loc[t]`` is what each of those
@@ -98,6 +99,82 @@ def broad_rating(rating: pd.DataFrame) -> pd.DataFrame:
     """Each notch (``BB2``) as its band of :data:`BANDS` (``BB``); a rating the provider does not grade is missing."""
     band = {r: r.rstrip("123") for r in RATINGS[:16]} | dict.fromkeys(RATINGS[16:], BANDS[-1])
     return pd.DataFrame(rating.apply(lambda column: column.map(band)))
+
+
+#: :func:`bond_rows`' columns: each a cached column, under the name a credit desk's model gives it.
+ROW_COLUMNS = {
+    "c.as_of_date": "date",
+    "c.listing_id": "listing_id",
+    "isin.value": "bond_id",
+    "cusip.value": "cusip",
+    "l.name": "description",
+    "ticker.value": "issuer",
+    "a.issuer_id": "issuer_id",
+    "l.currency": "currency",
+    "a.rating": "rating",
+    "a.maturity_date": "maturity_date",
+    "a.oas_bp": "oas",
+    "a.yield_to_worst_pct": "ytw",
+    "a.yield_to_maturity_pct": "ytm",
+    "a.price": "price",
+    "a.modified_duration_to_worst": "mod_dur_worst",
+    "a.effective_duration": "eff_dur",
+    "a.effective_convexity": "eff_convexity",
+    "c.weight_pct": "mkt_weight",
+    "a.excess_return_mtd_pct / 100.0": "excess_return",
+    "a.total_return_mtd_pct / 100.0": "total_return",
+    "a.sector": "sector_l1",
+    "a.industry_group": "sector_l2",
+    "a.industry": "sector_l3",
+    "a.sub_industry": "sector_l4",
+}
+
+
+def bond_rows(
+    cache: ResearchCache, code: str, start: str | None = None, end: str | None = None, *, vendor: str = "ice"
+) -> pd.DataFrame:
+    """Index ``code``'s members as one row per month end and bond (:data:`ROW_COLUMNS`), as ICE's files gave them.
+
+    The long form of :func:`load_index_data`, for a model written over rows (``fixed_income_research.strategies.
+    factor_model``): ``bond_id`` is the bond's ISIN and ``issuer`` ICE's ticker; ``mkt_weight`` stays in percent, as
+    ICE prints it, while the returns are fractions. The industry levels are the bond's own that month, as ICE
+    classified it (not its issuer's), the name the newest file's. Sorted by bond and date.
+    """
+    found = cache.query("SELECT index_id FROM fixed_income.index_definition WHERE code = ?", [code])
+    if found.empty:
+        raise KeyError(f"no bond index {code!r} in the cache: load its files and sync the cache")
+    window = ("AND c.as_of_date >= ? " if start else "") + ("AND c.as_of_date <= ? " if end else "")
+    params: list[object] = [
+        int(found["index_id"].iloc[0]),
+        vendor,
+        *([start] if start else []),
+        *([end] if end else []),
+    ]
+
+    def identifier(alias: str, entity: str, kind: str, key: str) -> str:
+        # one code per entity: the open row (identifiers are insert-only; a closed row is history)
+        return (
+            f"LEFT JOIN (SELECT entity_id, MIN(value) AS value FROM core.identifier WHERE entity_type = '{entity}' "
+            f"AND id_type = '{kind}' AND valid_to IS NULL GROUP BY entity_id) {alias} ON {alias}.entity_id = {key} "
+        )
+
+    rows = cache.query(
+        "SELECT " + ", ".join(f"{expr} AS {name}" for expr, name in ROW_COLUMNS.items()) + " "
+        "FROM fixed_income.index_constituent c "
+        "LEFT JOIN fixed_income.bond_analytics a ON a.listing_id = c.listing_id AND a.as_of_date = c.as_of_date "
+        "AND a.vendor = c.vendor "
+        "LEFT JOIN core.listing l ON l.listing_id = c.listing_id "
+        + identifier("isin", "listing", "ISIN", "c.listing_id")
+        + identifier("cusip", "listing", "CUSIP", "c.listing_id")
+        + identifier("ticker", "issuer", "ICE", "a.issuer_id")
+        + f"WHERE c.index_id = ? AND c.vendor = ? {window}",
+        params,
+    )
+    if rows.empty:
+        raise KeyError(f"index {code!r} has no constituents in the cache for that period")
+    rows["date"] = pd.to_datetime(rows["date"])
+    rows["maturity_date"] = pd.to_datetime(rows["maturity_date"])
+    return rows.sort_values(["bond_id", "date"]).reset_index(drop=True)
 
 
 def load_index_data(

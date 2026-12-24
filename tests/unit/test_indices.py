@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -108,3 +110,46 @@ def test_yearly_tracking_error_finds_the_year_a_copy_drifted() -> None:
     assert list(by_year.index) == [2020, 2021, 2022]
     assert by_year.loc[2020] == 0.0 and by_year.loc[2022] == 0.0
     assert by_year.loc[2021] == pytest.approx(0.003 * np.sqrt(252), rel=0.15)
+
+
+def test_a_level_printed_on_a_holiday_is_left_out_before_returns(tmp_path: Path) -> None:
+    from equity_research.analytics.indices import vendor_returns  # noqa: PLC0415
+    from equity_research.data.cache import ResearchCache  # noqa: PLC0415
+
+    def table(name: str, frame: pd.DataFrame) -> None:
+        (tmp_path / name).mkdir()
+        frame.to_parquet(tmp_path / name / "part-1.parquet")
+
+    table("core.vendor", pd.DataFrame({"vendor_id": [1], "vendor_code": ["refinitiv"], "name": ["LSEG"]}))
+    table(
+        "core.identifier",
+        pd.DataFrame({"entity_type": ["listing"], "entity_id": [7], "id_type": ["RIC"], "value": [".NIF500TRI"]}),
+    )
+    days = pd.to_datetime(["2012-09-18", "2012-09-19", "2012-09-20"])  # the 19th: an NSE holiday, a print of 4,390.8
+    table(
+        "equity.price_bar",
+        pd.DataFrame(
+            {"listing_id": 7, "vendor_id": 1, "trade_date": days, "close": [6066.0, 4390.8, 6022.0], "currency": "INR"}
+        ),
+    )
+    table(
+        "equity.corporate_action",
+        pd.DataFrame(
+            {
+                "listing_id": pd.Series([], dtype=int),
+                "vendor_id": pd.Series([], dtype=int),
+                "action_type": pd.Series([], dtype=str),
+                "ex_date": pd.Series([], dtype="datetime64[ns]"),
+                "amount": pd.Series([], dtype=float),
+                "ratio": pd.Series([], dtype=float),
+            }
+        ),
+    )
+    cache = ResearchCache(tmp_path)
+    kept = vendor_returns(cache, ".NIF500TRI", total=False, vendors=("refinitiv",), id_type="RIC")
+    assert kept.loc["2012-09-20"] == pytest.approx(6022 / 4390.8 - 1)  # from the holiday print: +37 %
+    sessions = vendor_returns(
+        cache, ".NIF500TRI", total=False, vendors=("refinitiv",), id_type="RIC", days=days.delete(1)
+    )
+    assert list(sessions.index) == [pd.Timestamp("2012-09-20")]
+    assert sessions.iloc[0] == pytest.approx(6022 / 6066 - 1)

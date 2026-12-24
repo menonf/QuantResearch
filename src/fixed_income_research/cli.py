@@ -10,7 +10,7 @@ from typing import Annotated
 import typer
 
 from fixed_income_research.data.cache import ResearchCache
-from fixed_income_research.pipelines.load_ice import load_ice
+from fixed_income_research.pipelines.load_ice import load_ice, reload_ice
 from fixed_income_research.pipelines.load_index_levels import load_index_levels
 from fixed_income_research.quality.checks import BOND_CHECKS
 from research_core.data.db.engine import get_engine
@@ -31,6 +31,12 @@ def load_ice_command(
 ) -> None:
     """Load ICE's index constituent files (new ones only): bonds, issuers, index weights, analytics."""
     typer.echo(json.dumps(load_ice(get_engine(), folder), indent=2, default=str))
+
+
+@app.command("reload-ice")
+def reload_ice_command() -> None:
+    """Read every constituent file loaded before again, from the raw zone: writes what the tables have gained since."""
+    typer.echo(json.dumps(reload_ice(get_engine()), indent=2, default=str))
 
 
 @app.command("load-index-levels")

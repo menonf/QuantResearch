@@ -298,6 +298,18 @@ class LsegClient:
             parts = [p for p in parts if not p.empty]
             return pd.concat(parts, ignore_index=True) if parts else pd.DataFrame()
 
+    def search(self, view: str, select: str, filter_: str, top: int) -> pd.DataFrame:
+        """One answer of LSEG's search (``ld.discovery.search``): what screens cannot list - retired RICs among them.
+
+        ``view`` names one of ``ld.discovery.Views`` (``EQUITY_QUOTES``). One request a call (measured 2026-12-22);
+        guarded and retried like the others.
+        """
+        ld = self._ensure_session()
+        return self._call(
+            lambda: ld.discovery.search(view=getattr(ld.discovery.Views, view), select=select, filter=filter_, top=top),
+            f"search {view}",
+        )
+
     def get_history(self, universe: Sequence[str], fields: Sequence[str], start: str, end: str) -> pd.DataFrame:
         """Daily unadjusted history (``ld.get_history``) as one long table ``[Instrument, Date, <field>...]``.
 

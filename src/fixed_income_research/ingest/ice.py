@@ -15,8 +15,13 @@ What the files are (Index Viewer downloads, one per index and month end):
    A bond that left the index at that rebalance is not in the file, so its last month's return is in no file.
 3. **An issuer is ICE's ticker.** ICE files a company and its financing subsidiaries under one ticker
    (``Alcoa Nederland Holding B.V.`` under ``AA``), so the ticker is the issuer and each bond keeps its own legal
-   name. The four industry levels and the country are the issuer's: where its bonds disagree in a month (a few in
-   a thousand), the issuer takes those of its largest weight.
+   name. ICE classifies each bond: its four industry levels are kept with the bond's analytics. The issuer has the
+   industry levels and the country of its largest weight, where its bonds disagree in a month (a few in a
+   thousand).
+4. **A weekend month end may be dated the Friday before.** ICE dates nearly every file on the calendar month end,
+   weekends included, but has none for some: October 2026's is ``H0A0-10302026.xlsx`` (``H0A0 for 10/30/2026
+   ( November Universe )``), the October rebalance priced at Friday's close. Such a file is that month end's,
+   stored under the month end (:func:`month_end`); any other date inside a month is refused.
 """
 
 from __future__ import annotations
@@ -63,15 +68,15 @@ CONSTITUENT = {
     "Face Value_LOC": "face_value",
     "Cash": "cash",
 }
-#: ICE's column -> ours, per issuer (:data:`~fixed_income_research.data.schema.issuer_classification`).
-ISSUER = {
+#: ICE's industry levels -> ours, widest first: per bond (with its analytics) and per issuer (its largest bond's).
+INDUSTRY = {
     "Industry Lvl 1 Desc": "sector",
     "Industry Lvl 2 Desc": "industry_group",
     "Industry Lvl 3 Desc": "industry",
     "Industry Lvl 4 Desc": "sub_industry",
-    "ISO Country Code": "country",
-    "Country-Region": "region",
 }
+#: ICE's column -> ours, per issuer (:data:`~fixed_income_research.data.schema.issuer_classification`).
+ISSUER = {**INDUSTRY, "ISO Country Code": "country", "Country-Region": "region"}
 IDENTITY = {
     "Cusip": "cusip",
     "ISIN number": "isin",
@@ -88,15 +93,33 @@ class LayoutError(ValueError):
     """A file is not an ICE constituent file as we know it."""
 
 
-def parse_name(name: str) -> tuple[str, dt.date]:
-    """``(index code, month end)`` from a file's name; refuses a name it cannot read or a date inside a month."""
+def month_end(dated: dt.date) -> dt.date | None:
+    """The month end a file dated ``dated`` stands for, ``None`` when it stands for none.
+
+    The month's last day itself; or, when that day is a Saturday or a Sunday, the Friday before it - the last close
+    of the month, which ICE has used for a weekend month end it has no file of its own for.
+    """
+    last = (dated.replace(day=28) + dt.timedelta(days=4)).replace(day=1) - dt.timedelta(days=1)
+    if dated == last or (last.weekday() >= 5 and dated.weekday() == 4 and (last - dated).days <= 2):
+        return last
+    return None
+
+
+def file_date(name: str) -> tuple[str, dt.date]:
+    """``(index code, date)`` as a file's name states them; refuses a name it cannot read."""
     match = NAME.match(name)
     if match is None:
         raise LayoutError(f"{name}: expected <index>-<MMDDYYYY>.xlsx")
     code, month, day, year = match.groups()
-    as_of = dt.date(int(year), int(month), int(day))
-    if (as_of + dt.timedelta(days=1)).month == as_of.month:
-        raise LayoutError(f"{name}: {as_of} is not a month end - the constituent files are month-end files")
+    return code, dt.date(int(year), int(month), int(day))
+
+
+def parse_name(name: str) -> tuple[str, dt.date]:
+    """``(index code, month end)`` from a file's name; refuses a name it cannot read or a date inside a month."""
+    code, dated = file_date(name)
+    as_of = month_end(dated)
+    if as_of is None:
+        raise LayoutError(f"{name}: {dated} is not a month end - the constituent files are month-end files")
     return code, as_of
 
 
@@ -109,26 +132,31 @@ def parse_title(title: str) -> tuple[str, dt.date, str] | None:
     return code, dt.date(int(year), int(month), int(day)), universe
 
 
-def read_constituents(path: Path) -> pd.DataFrame:
-    """The bonds of one file under ICE's own column names; checks the title, where there is one, against the name."""
+def read_constituents(path: Path, name: str | None = None) -> pd.DataFrame:
+    """The bonds of one file under ICE's own column names; checks the title, where there is one, against the name.
+
+    ``name`` is the file's name as downloaded, when ``path`` is not (the raw zone's copy, prefixed by its checksum).
+    """
+    name = name or path.name
     sheet = pd.read_excel(path, header=None, dtype=object)
     first = sheet.iloc[:, 0].astype("string").str.strip()
     header_rows = first.index[first == "Cusip"]
     if len(header_rows) == 0:
-        raise LayoutError(f"{path.name}: no header row (a first cell reading 'Cusip')")
+        raise LayoutError(f"{name}: no header row (a first cell reading 'Cusip')")
     header = int(header_rows[0])
     stated = parse_title(str(sheet.iloc[0, 0])) if header > 0 else None
-    code, as_of = parse_name(path.name)
-    if stated is not None and (stated[0], stated[1]) != (code, as_of):
-        raise LayoutError(f"{path.name}: its title says {stated[0]} for {stated[1]}")
+    parse_name(name)  # refuses a date inside a month
+    code, dated = file_date(name)  # the title states the date as named (a weekend month end's Friday)
+    if stated is not None and (stated[0], stated[1]) != (code, dated):
+        raise LayoutError(f"{name}: its title says {stated[0]} for {stated[1]}")
     table = sheet.iloc[header + 1 :].copy()
     table.columns = [str(c).strip() for c in sheet.iloc[header]]
     missing = [c for c in REQUIRED if c not in table.columns]
     if missing:
-        raise LayoutError(f"{path.name}: columns missing: {missing}")
+        raise LayoutError(f"{name}: columns missing: {missing}")
     table = table[table["ISIN number"].notna()].reset_index(drop=True)  # the small print has no ISIN
     if table.empty:
-        raise LayoutError(f"{path.name}: no bonds")
+        raise LayoutError(f"{name}: no bonds")
     return table
 
 
@@ -150,7 +178,7 @@ def cusip9(cusip8: str) -> str:
 
 @dataclass(frozen=True)
 class IndexMonth:
-    """One file, normalised: its bonds, and its issuers with what ICE says of each."""
+    """One file, normalised: its bonds (with their industry levels), and its issuers with what ICE says of each."""
 
     bonds: pd.DataFrame
     issuers: pd.DataFrame
@@ -180,5 +208,5 @@ def normalize(table: pd.DataFrame) -> IndexMonth:
     issuers = ordered.drop_duplicates("ticker")[["ticker", "name", *ISSUER.values()]].reset_index(drop=True)
     varied = bonds.groupby("ticker")[["sub_industry", "country"]].nunique().gt(1).any(axis=1)
     return IndexMonth(
-        bonds=bonds.drop(columns=list(ISSUER.values())), issuers=issuers, issuers_disagreeing=int(varied.sum())
+        bonds=bonds.drop(columns=["country", "region"]), issuers=issuers, issuers_disagreeing=int(varied.sum())
     )

@@ -17,7 +17,7 @@ from equity_research.pipelines.load_estimates import load_estimates
 from equity_research.pipelines.load_estimates import probe as probe_estimates
 from equity_research.pipelines.load_financedatabase import load_financedatabase
 from equity_research.pipelines.load_lseg import START as LSEG_START
-from equity_research.pipelines.load_lseg import load_lseg, probe, probe_uk
+from equity_research.pipelines.load_lseg import load_lseg, probe, probe_in, probe_uk
 from equity_research.pipelines.load_norgate import load_norgate
 from equity_research.pipelines.load_norgate import probe as probe_norgate
 from equity_research.pipelines.load_rules import load_rules
@@ -61,21 +61,25 @@ def load_lseg_command(
     steps: str = "",
     market: str = "US",
     start: str | None = None,
+    end: str | None = None,
     indices: str = "",
+    candidates: int | None = None,
 ) -> None:
     """Load from LSEG (needs LSEG Workspace running): the whole history, or from --since YYYY-MM-DD. Resumable.
 
-    --market UK loads London (the FTSE UK indices); --start and --indices FTSE100 narrow a trial build; --steps
-    defaults to the market's own.
+    --market UK loads London (the FTSE UK indices), --market IN India (the NSE: run probe-lseg-in first); --start,
+    --end and --indices FTSE100 (India: --candidates 50) narrow a trial build; --steps defaults to the market's own.
     """
     _logging(verbose)
     report = load_lseg(
         get_engine(),
         start=start or LSEG_START,
+        end=end,
         since=dt.date.fromisoformat(since) if since else None,
         steps=[s for s in steps.split(",") if s] or None,
         market=market,
         indices=[i for i in indices.split(",") if i] or None,
+        candidates=candidates,
     )
     typer.echo(json.dumps(report, indent=2, default=str))
 
@@ -90,6 +94,12 @@ def probe_lseg_command() -> None:
 def probe_lseg_uk_command() -> None:
     """Check what a London (FTSE UK) load relies on: members, closes, currencies, half-years, levels (~20 requests)."""
     typer.echo(probe_uk().to_string(index=False))
+
+
+@app.command("probe-lseg-in")
+def probe_lseg_in_command() -> None:
+    """Check what an India (NSE) load relies on: shares listed and delisted, closes, codes, counts (~40 requests)."""
+    typer.echo(probe_in().to_string(index=False))
 
 
 @app.command("load-estimates")

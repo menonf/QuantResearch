@@ -25,8 +25,9 @@ from equity_research.pipelines.load_corrections import load_corrections
 from equity_research.pipelines.load_estimates import load_estimates, refresh_estimates
 from equity_research.pipelines.load_estimates import probe as probe_estimates
 from equity_research.pipelines.load_financedatabase import load_financedatabase
-from equity_research.pipelines.load_lseg import MARKETS, load_lseg, market_rics
+from equity_research.pipelines.load_lseg import MARKETS, load_lseg, market_rics, refresh_steps
 from equity_research.pipelines.load_lseg import probe as probe_lseg
+from equity_research.pipelines.load_lseg import probe_in as probe_lseg_in
 from equity_research.pipelines.load_lseg import probe_uk as probe_lseg_uk
 from equity_research.pipelines.load_norgate import load_norgate
 from equity_research.pipelines.load_norgate import probe as probe_norgate
@@ -86,6 +87,12 @@ def refresh_start(newest: dt.date) -> dt.date:
     return (newest - dt.timedelta(days=PRICE_OVERLAP_DAYS)).replace(day=1)
 
 
+def _refresh_india(engine: Engine) -> dict[str, Any]:
+    """India's refresh: prices, actions and rates daily; everything on the first run after a month end."""
+    since = price_since(engine, "refinitiv", "IN")
+    return load_lseg(engine, market="IN", since=since, steps=refresh_steps(engine, "IN") if since else None)
+
+
 def _repository(engine: Engine) -> dict[str, Any]:
     """The repository's own facts: its corporate-action corrections and its strategy rule sets."""
     return {"corrections": load_corrections(engine), "rules": load_rules(engine)}
@@ -109,6 +116,17 @@ SOURCES: dict[str, Source] = {
         needs="LSEG Workspace running; ~4,000 requests from nothing (resumable), a few hundred a day after",
         probe=probe_lseg_uk,
     ),
+    "refinitiv_in": Source(
+        "refinitiv",
+        "India (NSE): the shares listed and retired, the listings of the 1,200 largest companies, official closes in "
+        "rupees, dividends, bonus issues, share counts, quarterly statements as first reported; our India 100 / 150 / "
+        "250, derived by rule",
+        build=lambda engine: load_lseg(engine, market="IN"),
+        refresh=_refresh_india,
+        needs="LSEG Workspace running; ~7,400 requests from nothing (resumable), ~200 a day after and ~650 on the "
+        "first refresh after each month end",
+        probe=probe_lseg_in,
+    ),
     "estimates": Source(
         "refinitiv",
         "analysts' estimates (I/B/E/S): monthly consensus history, reported actuals, revision counts",
@@ -124,6 +142,13 @@ SOURCES: dict[str, Source] = {
         build=lambda engine: load_estimates(engine, market="UK"),
         refresh=lambda engine: refresh_estimates(engine, market="UK"),
         needs="LSEG Workspace running; after refinitiv_uk (its listings and splits)",
+    ),
+    "estimates_in": Source(
+        "refinitiv",
+        "analysts' estimates (I/B/E/S) of India's listings, in rupees",
+        build=lambda engine: load_estimates(engine, market="IN"),
+        refresh=lambda engine: refresh_estimates(engine, market="IN"),
+        needs="LSEG Workspace running; after refinitiv_in (its listings, splits and derived indices)",
     ),
     "yahoo": Source(
         "yahoo",

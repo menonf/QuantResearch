@@ -21,9 +21,12 @@ code. This file adds what a session needs to work here safely. Machine-learning 
 * Equity notebooks are under `notebooks/equity/`, fixed income ones under `notebooks/fixed_income/`, numbered
   folder.position; each says what it needs and produces.
 * Fixed income: month-end files `<index>-<MMDDYYYY>.xlsx` in the folder `EQR_ICE_DIR`, loaded by `fir load-ice`
-  (new files only, any order). The file of a month end is the index after its rebalance: next month's weights,
-  the past month's returns; a bond that left has no return for its last month. Each asset class's research cache
-  and artifacts have their own folder: `data/<db>/cache/<asset class>/`, `data/<db>/research/<asset class>/`.
+  (new files only, any order); `fir reload-ice` reads every loaded file again from the raw zone after the tables
+  gain a column (each bond's own industry, 2026-12-11). A weekend month end may come dated the Friday before
+  (October 2026: `H0A0-10302026.xlsx`): it loads under the month end, unless the month end has a file of its own.
+  The file of a month end is the index after its rebalance: next month's weights, the past month's returns; a bond
+  that left has no return for its last month. Each asset class's research cache and artifacts have their own
+  folder: `data/<db>/cache/<asset class>/`, `data/<db>/research/<asset class>/`.
 * The repository was called EquityResearch until November 2026 (the `EQR_*` settings, the keyring service
   `equity_research` and the `eqr` command keep their names).
 * Migrations: one history from `0001` in `migrations/versions` (started 2026-11-15 with the multi-asset layout).
@@ -48,8 +51,9 @@ code. This file adds what a session needs to work here safely. Machine-learning 
   they reach Azure. `quant_research_gate` is an empty, migrated database the integration tests run in (their
   own scratch databases have fixed names - `equity_research_test*` - and are dropped after: never give a database
   one of those names). `equity_research_local` (old layout, migration 0011, rebuilt 2026-11-12) is kept unchanged
-  at the user's request: never migrate, empty or drop it. Confirm before anything destructive on Azure (emptying a
-  table, a migration that rewrites data, a rebuild).
+  at the user's request: never migrate, empty or drop it. `quant_research_in_trial` (new history, 2026-12-22) holds
+  India's trial build (2015-2016, 50 candidates) and its own raw zone. Confirm before anything destructive on Azure
+  (emptying a table, a migration that rewrites data, a rebuild).
 * Secrets live in the OS keyring (service `equity_research`): never in files, never printed, never in a URL. Vendor
   keys: `eqr set-key tiingo|simfin`.
 * Each database has its own data folder `data/<db name>/` (raw zone + research cache); `data/` is not in git.
@@ -77,7 +81,8 @@ Data checks: `eqr checks` (the gates) and `eqr audit` (every architecture rule a
 ## Vendor facts worth knowing
 
 * **LSEG** (Workspace on this PC): 10,000 requests and 5 GB a day, reset at midnight local time; check with
-  `GET http://localhost:9000/api/throttling/limits`. `get_history` costs one request **per RIC** and returns up to
+  `LsegClient().allowance()` (Workspace's proxy port is whatever it wrote to `.portInUse`, `client.workspace_port()`:
+  9005 on 2026-12-22, not 9000). `get_history` costs one request **per RIC** and returns up to
   ~3,000 days, so prices go in 11-year windows; `get_data` costs one per call. lseg-data cannot build a history mixing
   index levels (no volume) with stocks - levels are asked apart. Builds start on 2000-01-01 (prices from 1998, a year
   before for momentum): three price windows per RIC; a full build of both markets with their estimates took ~14,200
@@ -102,8 +107,34 @@ Data checks: `eqr checks` (the gates) and `eqr audit` (every architecture rule a
   estimates (never stored). Share issues, buybacks, borrowing and the capital ratios come from the SEC alone.
 * **LSEG London** (`--market UK`; facts in `fields.py`'s London section, `eqr probe-lseg-uk` repeats them): prices in
   pence (`GBX`), official closes `OFF_CLOSE` (not `TRDPRC_1`); dividends in pounds; tickers from `TR.ExchangeTicker`;
-  companies by PermID; investment trusts by TRBC industry; statements `TR.F.*` half-yearly with `ReportingState=Orig`
-  (as first reported); an unknown `TR.F.*` name is silently left out of the answer - check the columns.
+  companies by PermID; closed-end funds (`fund`, left out of research) by TRBC industry: "UK Investment Trusts" and
+  "Closed End Funds" (`fields.FUND_INDUSTRIES`; the second, mostly Guernsey/Jersey funds, was missed until 2026-12-24).
+  Some funds sit under "Investment Management & Fund Operators" beside real managers (HarbourVest, NB Private Equity,
+  TwentyFour Income beside Man Group, Jupiter) and are still typed equity: TRBC cannot tell them apart.
+  "Investment Holding Companies" are mostly operating companies bought out (Safeway), filed as their buyer's shell.
+  Statements `TR.F.*` half-yearly with `ReportingState=Orig` (as first reported); an unknown `TR.F.*` name is silently
+  left out of the answer - check the columns.
+* **LSEG India** (`--market IN`, NSE only; facts in `fields.py`'s India section, `eqr probe-lseg-in` repeats them): no
+  Indian index membership at all (`0#.NIFTY500` is empty), so the universe is derived by our rule (`reference.IN_RULE`)
+  from a screen, a search of retired RICs and monthly company values, stored under vendor `repository`
+  (docs/ARCHITECTURE.md section 5). Prices `OFF_CLOSE` / `ACVOL_UNS` in rupees (`TRDPRC_1` empty); `TR.PriceClose` comes
+  adjusted for later capital changes even with `Adjusted:0` (equal to `OFF_CLOSE` only after a line's last one); share
+  lines change ISIN (and often RIC) at a face-value split - joined by `TR.ISIN` history; quarters `FQ` + years with
+  `ReportingState=Orig` (standalone quarters before about FY2020); levels `.NIF500TRI`, `.NIFTY100`, `.NIMI150` (from
+  2019 only), `.NISM250`; `INR=` in rupees per dollar. `.NIF500TRI` printed a level on a holiday (2012-09-19) and three
+  one-day prints reversed the next day (2015-09-03, 2015-12-03, 2019-08-21; `.NIFTY500` has none): universes drop
+  holiday prints (`trading_days`), `vendor_returns(days=)` too, and active measures are monthly, so they cancel. Capital
+  changes repeat identical factors on one day for separate actions (Tech Mahindra 2015-03-19: two 0.5s), and LSEG lacks
+  some bonuses (Motherson Sumi's 1:2 of 2013-12): India's split rules are stricter (`Market.split_confirm_share`,
+  `split_jump`), gate `in_unexplained_moves` lists what is left (mostly non-member days and moves after gaps; 8 one-day
+  spikes that reverse, none on a month end). The candidates are the 1,200 largest companies at any month end (3,366 of
+  ~4,800 RICs): a cut of 1,000 left 2000-2003's smallest member ranked up to 1,108th, and the `members` step refuses a
+  month whose smallest member is not above the cut. The rule starts in 2000-02, the first month whose own share counts
+  cover 90 % of the eligible (`RankRule.count_coverage`). The full build on `quant_research_local` (2026-12-22/23, to
+  2026-12-22) cost ~9,000 requests over two days, its estimates 659 more: large I/B/E/S calls cost ~2 requests each
+  against the allowance, so the client's own count (403) understates them. `refinitiv_in` and `estimates_in` are in the
+  default `EQR_SOURCES` since 2026-12-23: a daily refresh asks India ~200 requests (prices, actions, rates), the first
+  after a month end ~650 more (discovery, listings, counts, statements, members, I/B/E/S).
 * **SEC**: XBRL accounts begin 2009-2011, so research reads accounts SEC-first, LSEG answering on any date the SEC
   cannot yet (before XBRL, during its first four quarters, a company it lacks) - one vendor per company and date.
   Companies are matched to CIKs by ticker, CUSIP and registrant name; a name-matched CIK only fills the periods

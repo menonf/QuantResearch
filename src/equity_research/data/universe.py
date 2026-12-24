@@ -94,6 +94,9 @@ SUBUNITS = {"GBX": ("GBP", 100.0)}
 #: sales, on shorts (taken as contracts for difference) or on a company incorporated elsewhere (Jersey, Guernsey).
 STAMP_DUTY_BPS = {"GB": 50.0, "IE": 100.0}
 LONDON = "XLON"
+#: Stamp duty on buying a share on an Indian exchange (0.015 % since July 2020), whatever the company; the securities
+#: transaction tax, charged on both sides, is part of the segments' trading costs (``reference``).
+EXCHANGE_BUY_TAX_BPS = {"XNSE": 1.5, "XBOM": 1.5}
 #: One price per listing and day: the first preferred vendor's.
 PRICE_KEY = ("listing_id", "trade_date")
 
@@ -668,7 +671,7 @@ def universe_currency(cache: ResearchCache, index_ids: pd.Series) -> str:
 
 
 def operating_companies(cache: ResearchCache, listing_ids: pd.Series) -> set[int]:
-    """The listings that are a company's shares - not a closed-end fund (``fund``: a UK investment trust)."""
+    """The listings that are a company's shares - not a closed-end fund (``fund``: an investment trust, say)."""
     rows = cache.query(
         f"SELECT listing_id FROM core.listing WHERE listing_id IN ({id_list(listing_ids)}) "
         "AND instrument_type <> 'fund'"
@@ -677,16 +680,20 @@ def operating_companies(cache: ResearchCache, listing_ids: pd.Series) -> set[int
 
 
 def stamp_duty(cache: ResearchCache, listing_ids: pd.Index) -> pd.Series:
-    """``listing_id -> bps`` charged on buying it: a London share's, by where its company is incorporated.
+    """``listing_id -> bps`` charged on buying it: in London by where its company is incorporated, in India on all.
 
-    :data:`STAMP_DUTY_BPS`; a listing elsewhere, or of a company incorporated elsewhere, is not in the answer.
+    :data:`STAMP_DUTY_BPS` in London, :data:`EXCHANGE_BUY_TAX_BPS` in India; a listing elsewhere, or a London one of a
+    company incorporated elsewhere, is not in the answer.
     """
     rows = cache.query(
-        "SELECT l.listing_id, i.incorporation_country FROM core.listing l "
+        "SELECT l.listing_id, l.exchange_mic, i.incorporation_country FROM core.listing l "
         "JOIN core.issuer i ON i.issuer_id = l.issuer_id "
-        f"WHERE l.listing_id IN ({id_list(listing_ids.to_series())}) AND l.exchange_mic = '{LONDON}'"
+        f"WHERE l.listing_id IN ({id_list(listing_ids.to_series())})"
     )
-    return rows.set_index("listing_id")["incorporation_country"].map(STAMP_DUTY_BPS).dropna().astype(float)
+    london = rows["exchange_mic"].eq(LONDON)
+    taxed = rows["incorporation_country"].map(STAMP_DUTY_BPS).where(london)
+    taxed = taxed.where(london, rows["exchange_mic"].map(EXCHANGE_BUY_TAX_BPS))
+    return pd.Series(taxed.to_numpy(), index=rows["listing_id"].to_numpy()).dropna().astype(float)
 
 
 def memberships(cache: ResearchCache, index_ids: pd.Series, vendors: tuple[str, ...]) -> pd.DataFrame:

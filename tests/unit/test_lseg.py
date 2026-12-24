@@ -5,7 +5,7 @@ import pytest
 from equity_research.ingest.vendors.refinitiv import fields, rics
 from equity_research.ingest.vendors.refinitiv import normalize as norm
 from equity_research.ingest.vendors.refinitiv.client import LsegClient, ThrottledError
-from equity_research.pipelines.load_lseg import buckets, request_key
+from equity_research.pipelines.load_lseg import IN, UK, US, buckets, request_key
 
 
 def missing(value: object) -> bool:
@@ -284,6 +284,59 @@ def test_the_uk_probe_reports_a_broken_expectation_and_stops_at_the_limit() -> N
     assert len(report) == 10  # nine checks, then the allowance left
 
 
+def test_the_india_probe_checks_facts_not_rows_and_stops_at_the_limit() -> None:
+    from typing import cast  # noqa: PLC0415
+
+    from equity_research.ingest.vendors.refinitiv.client import LsegClient, ThrottledError  # noqa: PLC0415
+    from equity_research.pipelines.load_lseg import probe_in  # noqa: PLC0415
+
+    class FewShares:
+        """A screen of three ordinary shares; a search that finds HDFC; past three requests, LSEG's limit."""
+
+        calls = 0
+
+        def _count(self) -> None:
+            self.calls += 1
+            if self.calls > 3:
+                raise ThrottledError("LSEG limit reached (test)")
+
+        def get_data(self, universe: list[str], fields_: list[str], *args: object) -> pd.DataFrame:
+            self._count()
+            return pd.DataFrame(
+                {
+                    "Instrument": ["RELI.NS", "INFY.NS", "TCS.NS"],
+                    "ISIN": ["INE002A01018", "INE009A01021", "INE467B01029"],
+                    "Exchange Ticker": ["RELIANCE", "INFY", "TCS"],
+                    "Company Common Name": ["Reliance", "Infosys", "TCS"],
+                    "Instrument Type Code": ["FULLPAID", "ORD", "ORD"],
+                }
+            )
+
+        def search(self, *args: object) -> pd.DataFrame:
+            self._count()
+            return pd.DataFrame(
+                {
+                    "RIC": ["HDFC.NS^G23"],
+                    "IssueISIN": ["INE001A01036"],
+                    "TickerSymbol": ["HDFC"],
+                    "DTSubjectName": ["HDFC"],
+                }
+            )
+
+        def get_history(self, *args: object) -> pd.DataFrame:
+            raise AssertionError("not reached")
+
+        def allowance(self) -> dict[str, int] | None:
+            return None
+
+    report = probe_in(cast(LsegClient, FewShares())).set_index("dataset")
+    assert "3 NSE RICs" in str(report.loc["listed shares: the NSE screen", "detail"])  # an answer, but not enough
+    assert report.loc["delisted shares: the search", "ok"]
+    assert "limit reached" in str(report.loc["codes: ISIN, SEDOL, NSE symbol, rupees", "detail"])
+    assert report["detail"].str.contains("not tried").sum() == 13  # after the limit, nothing more is asked
+    assert len(report) == 18  # seventeen checks, then the allowance left
+
+
 class FakeHistoryLd:
     """``ld.get_history`` as lseg-data builds it (seen live 2026-10-25): index levels answer the close only."""
 
@@ -504,13 +557,13 @@ def test_a_yearly_item_is_dated_by_its_years_announcement_and_payments_and_ratio
 def test_london_listings_take_lseg_tickers_pence_permids_and_funds() -> None:
     raw = pd.DataFrame(
         {
-            "Instrument": ["SJP.L", "SMT.L", "VNHq.L", ".FTSE"],
-            "Company Common Name": ["St James's Place PLC", "Scottish Mortgage", "Vianet", ""],
-            "ISIN": ["GB0007669376", "GB00BLDYK618", "GB00B1G55Q09", ""],
-            "SEDOL": ["0766937", "BLDYK61", "B1G55Q0", ""],
-            "CUSIP": ["", "", "", ""],
-            "Exchange Country Code": ["GB", "GB", "GB", ""],
-            "Exchange Ticker": ["STJ", "SMT", "VNH", ""],
+            "Instrument": ["SJP.L", "SMT.L", "VNHq.L", "HICL.L", ".FTSE"],
+            "Company Common Name": ["St James's Place PLC", "Scottish Mortgage", "Vianet", "HICL Infrastructure", ""],
+            "ISIN": ["GB0007669376", "GB00BLDYK618", "GB00B1G55Q09", "GB00BJLP1Y77", ""],
+            "SEDOL": ["0766937", "BLDYK61", "B1G55Q0", "BJLP1Y7", ""],
+            "CUSIP": ["", "", "", "", ""],
+            "Exchange Country Code": ["GB", "GB", "GB", "GB", ""],
+            "Exchange Ticker": ["STJ", "SMT", "VNH", "HICL", ""],
         }
     )
     attrs = norm.instruments(raw, level_currency="GBP").set_index("ric")
@@ -519,16 +572,17 @@ def test_london_listings_take_lseg_tickers_pence_permids_and_funds() -> None:
     firms = norm.companies(
         pd.DataFrame(
             {
-                "Instrument": ["SJP.L", "SMT.L", "VNHq.L"],
-                "Organization PermID": [4295895330, 4295895352, 4295894740],
-                "Country ISO Code of Incorporation": ["GB", "GB", "JE"],
-                "TRBC Industry Name": ["Investment Management", "UK Investment Trusts", "Software"],
+                "Instrument": ["SJP.L", "SMT.L", "VNHq.L", "HICL.L"],
+                "Organization PermID": [4295895330, 4295895352, 4295894740, 5000001],
+                "Country ISO Code of Incorporation": ["GB", "GB", "JE", "GB"],
+                "TRBC Industry Name": ["Investment Management", "UK Investment Trusts", "Software", "Closed End Funds"],
             }
         )
     )
     frame = norm.listings(attrs.reset_index().merge(firms, on="ric", how="left")).set_index("anchor")
     assert frame.loc["SJP.L", "issuer_permid"] == "4295895330" and missing(frame.loc["SJP.L", "issuer_isin"])
     assert frame.loc["SMT.L", "instrument_type"] == "fund" and frame.loc["SJP.L", "instrument_type"] == "equity"
+    assert frame.loc["HICL.L", "instrument_type"] == "fund"  # a closed-end fund TRBC does not call an investment trust
     assert frame.loc["VNHq.L", "incorporated"] == "JE" and missing(frame.loc["VNHq.L", "share_class"])
     assert frame.loc[".FTSE", "instrument_type"] == "index" and missing(frame.loc[".FTSE", "issuer_permid"])
 
@@ -570,7 +624,7 @@ def test_half_years_become_years_so_far_and_years_stay_as_reported() -> None:
         ]
     )
     years = _statement([("TSCO.L", "2017-02-25", 55_917.0, 45_853.0, "2017-04-12 12:00")])
-    facts = norm.half_year_statements(halves, years, unit="GBP")
+    facts = norm.first_reported_statements(halves, years, unit="GBP", months=6)
     revenue = facts[facts["item"] == "revenue"].set_index("period_type")
     assert revenue.loc["YTD", "value"] == 27_338 and revenue.loc["YTD", "period_start"] == pd.Timestamp("2016-02-28")
     assert revenue.loc["FY", "value"] == 55_917  # as reported, not the halves added up
@@ -579,6 +633,157 @@ def test_half_years_become_years_so_far_and_years_stay_as_reported() -> None:
     assets = facts[facts["item"] == "total_assets"]
     assert sorted(assets["value"]) == [45_853.0, 47_172.0] and (assets["period_type"] == "I").all()  # once per day
     assert (facts.loc[facts["item"] == "capex", "value"] > 0).all()  # paid, as an amount
+
+
+def test_indian_quarters_are_their_own_amounts_and_the_fourth_comes_from_the_year() -> None:
+    quarters = _statement(
+        [
+            ("RELI.NS", "2014-06-30", 100.0, 900.0, "2014-07-18 12:00"),
+            ("RELI.NS", "2014-09-30", 110.0, 950.0, "2014-10-17 12:00"),
+            ("RELI.NS", "2014-12-31", 120.0, 960.0, "2015-01-16 12:00"),
+            ("RELI.NS", "2015-03-31", 130.0, 1000.0, "2015-04-17 12:00"),  # the fourth: the year has it
+        ]
+    )
+    years = _statement([("RELI.NS", "2015-03-31", 460.0, 1000.0, "2015-04-17 12:00")])
+    facts = norm.first_reported_statements(quarters, years, unit="INR", months=3)
+    revenue = facts[facts["item"] == "revenue"].sort_values("period_end")
+    assert revenue["period_type"].tolist() == ["Q", "Q", "Q", "FY"]
+    assert revenue["period_start"].iloc[1] == pd.Timestamp("2014-07-01")  # three months, not the year so far
+    assert revenue["value"].iloc[-1] == 460.0 and (facts["unit"] == "INR").all()
+
+
+def test_nse_shares_are_ordinary_shares_with_plain_rics() -> None:
+    screen = pd.DataFrame(
+        {
+            "Instrument": ["RELI.NS", "NIFTYBEES.NS", "TATAMDVR.NS", "INFY.NS"],
+            "ISIN": ["INE002A01018", "INF204KB14I2", "IN9155A01020", "INE009A01021"],
+            "Exchange Ticker": ["RELIANCE", "NIFTYBEES", "TATAMTRDVR", "INFY"],
+            "Company Common Name": ["Reliance", "Nippon ETF", "Tata Motors DVR", "Infosys"],
+            "Instrument Type Code": ["FULLPAID", "ETF", "ORD", "ORD"],
+        }
+    )
+    assert norm.nse_shares(screen)["ric"].tolist() == ["RELI.NS", "INFY.NS"]  # no fund, no DVR (an IN9 ISIN)
+    search = pd.DataFrame(
+        {
+            "RIC": ["HDFC.NS^G23", "HDFCau.NS^G23", "HDFC.NSf^G23", "OLD.NS^A07"],
+            "IssueISIN": ["INE001A01036", "INE001A01036", "INE001A01036", None],
+            "TickerSymbol": ["HDFC", "HDFC", "HDFC", None],
+            "DTSubjectName": ["HDFC Ltd"] * 3 + ["Old Co"],
+        }
+    )
+    assert norm.delisted_shares(search)["ric"].tolist() == ["HDFC.NS^G23", "OLD.NS^A07"]  # no auction or odd-lot book
+    with pytest.raises(norm.MissingColumnsError):
+        norm.delisted_shares(search.drop(columns="IssueISIN"))
+
+
+def test_candidates_are_the_largest_at_some_month_end_with_a_years_history() -> None:
+    values = pd.DataFrame(
+        {
+            "ric": ["A.NS", "B.NS", "C.NS", "A.NS", "B.NS", "C.NS"],
+            "as_of_date": pd.to_datetime(["2015-01-30"] * 3 + ["2015-02-27"] * 3),
+            "value": [300.0, 200.0, 100.0, 300.0, 50.0, 100.0],
+        }
+    )
+    spans = norm.candidate_spans(values, 2, 400).set_index("ric")
+    assert sorted(spans.index) == ["A.NS", "B.NS", "C.NS"]  # C joins the two largest in February, B leaves
+    assert spans.loc["B.NS", "first"] == pd.Timestamp("2015-01-31") - pd.Timedelta(days=400)
+    assert spans.loc["B.NS", "last"] == pd.Timestamp("2015-02-28")  # a month after its last month among them
+    assert spans.loc["C.NS", "last"] == pd.Timestamp("2015-03-31")
+
+
+def test_a_retired_rics_values_after_its_month_are_left_out() -> None:
+    raw = pd.DataFrame(
+        {
+            "Instrument": ["HDFC.NS^G23"] * 3,
+            "Company Market Cap": [5e12, 5.1e12, 5.1e12],
+            "Date": ["2023-06-30", "2023-07-31", "2023-09-29"],
+        }
+    )
+    out = norm.company_values(raw)  # retired in July 2023 (G23): September's repeat is not a value
+    assert out["as_of_date"].tolist() == [pd.Timestamp("2023-06-30"), pd.Timestamp("2023-07-31")]
+
+
+def test_share_lines_follow_every_isin_a_ric_ever_had() -> None:
+    attrs = pd.DataFrame(
+        {
+            "ric": ["ASPN.NS", "NEW.NS", "OLD.NS^B12", "LONE.NS^C05"],
+            "isin": ["INE021A01026", "INE999X01027", "INE999X01019", None],
+        }
+    )
+    # Asian Paints' face-value split changed its ISIN; OLD retired with the ISIN NEW had before its own split
+    history = pd.DataFrame(
+        {
+            "ric": ["ASPN.NS", "ASPN.NS", "NEW.NS", "NEW.NS"],
+            "isin": ["INE021A01018", "INE021A01026", "INE999X01019", "INE999X01027"],
+            "valid_from": pd.to_datetime(["1998-08-04", "2013-07-29", "2001-01-01", "2014-05-02"]),
+            "valid_to": pd.to_datetime(pd.Series(["2013-07-29", None, "2014-05-02", None], dtype="object")),
+        }
+    )
+    key = norm.isin_groups(attrs, history)
+    assert key["NEW.NS"] == key["OLD.NS^B12"] == "INE999X01019" and key["ASPN.NS"] == "INE021A01018"
+    assert key["LONE.NS^C05"] is None
+    lines = norm.share_lines(attrs.assign(isin=attrs["ric"].map(key), cusip=None, sedol=None))
+    assert lines["OLD.NS^B12"] == "NEW.NS" and lines["LONE.NS^C05"] == "LONE.NS^C05"
+    dated = norm.dated_isins(attrs, history).set_index("value")
+    assert missing(dated.loc["INE021A01018", "valid_from"])  # a line's first ISIN holds from the start
+    assert dated.loc["INE021A01026", "valid_from"] == pd.Timestamp("2013-07-29")
+    assert "INE999X01019" in dated.index  # OLD's own: undated, as LSEG gives no history for it
+
+
+def test_isin_history_dates_each_isin_until_the_next() -> None:
+    raw = pd.DataFrame(
+        {
+            "Instrument": ["ASPN.NS", "ASPN.NS"],
+            "ISIN": ["INE021A01018", "INE021A01026"],
+            "Date": ["1998-08-04", "2013-07-29"],
+        }
+    )
+    out = norm.isin_history(raw)
+    assert out["valid_to"].iloc[0] == pd.Timestamp("2013-07-29") and missing(out["valid_to"].iloc[1])
+
+
+def test_isin_history_keeps_one_isin_of_a_day_the_ordinary_shares() -> None:
+    raw = pd.DataFrame(
+        {
+            "Instrument": ["BIRC.NS^C17"] * 3,
+            "ISIN": ["INE655I01024", "IN8655I01023", "INE655I01032"],
+            "Date": ["2009-10-23", "2026-07-14", "2026-07-14"],
+        }
+    )
+    out = norm.isin_history(raw)
+    assert list(out["isin"]) == ["INE655I01024", "INE655I01032"]  # never a validity ending the day it starts
+    assert out["valid_to"].iloc[0] == pd.Timestamp("2026-07-14") and missing(out["valid_to"].iloc[1])
+
+
+def test_a_refresh_close_is_taken_only_where_it_equals_the_stored_one() -> None:
+    days = pd.to_datetime(["2026-11-02", "2026-11-03"])
+    held = pd.DataFrame(
+        {"ric": ["A.NS", "A.NS", "B.NS", "B.NS"], "trade_date": [*days, *days], "close": [10.0, 11, 20, 22]}
+    )
+    fresh = pd.DataFrame(
+        {
+            "ric": ["A.NS", "A.NS", "B.NS", "B.NS", "C.NS"],
+            "trade_date": [*days, *days, days[0]],
+            "close": [10.0, 11, 10, 11, 5],  # B: a bonus since halved its past closes; C: nothing stored to compare
+        }
+    )
+    assert norm.closes_agree(fresh, held) == {"A.NS"}
+
+
+def test_indian_rics_are_indias_and_spell_no_ticker() -> None:
+    assert rics.exchange_mic("RELI.NS") == "XNSE" and rics.exchange_mic("HDFC.NS^G23") == "XNSE"
+    assert rics.exchange_mic("RELI.BO") == "XBOM" and rics.share_class("RELI.NS") is None
+    raw = pd.DataFrame(
+        {
+            "Instrument": ["RELI.NS", ".NIF500TRI"],
+            **{col: [None, None] for col in fields.INSTRUMENT_COLUMNS if col != "Instrument"},
+        }
+    )
+    ticker_col = next(c for c, n in fields.INSTRUMENT_COLUMNS.items() if n == "ticker")
+    raw[ticker_col] = ["RELIANCE", None]
+    out = norm.instruments(raw, level_currency="INR").set_index("ric")
+    assert out.loc["RELI.NS", "ticker"] == "RELIANCE" and out.loc["RELI.NS", "currency"] == "INR"
+    assert out.loc[".NIF500TRI", "currency"] == "INR"
 
 
 def test_exchange_rates_read_as_dollars_per_unit() -> None:
@@ -704,6 +909,69 @@ def test_the_share_count_confirms_lsegs_split_that_came_with_cash() -> None:
     # the same split without the count's change stays left out
     _, _, flat = _jump_on_day_3("PINE.L", 39.3, 315.0, 1.4e9, 1.4e9)
     assert not norm.confirm_by_share_count(changes, closes, flat, days_after=3)["verified"].any()
+
+
+def _tech_mahindra() -> pd.DataFrame:
+    """TEML.NS's closes around 2015-03-19, when a face-value split and a 1:1 bonus quartered its price."""
+    days = pd.to_datetime(
+        ["2015-03-17", "2015-03-18", "2015-03-19", "2015-03-20", "2015-03-23", "2015-03-24", "2015-03-25"]
+    )
+    return pd.DataFrame(
+        {"ric": "TEML.NS", "trade_date": days, "close": [2862.9, 2800.5, 687.15, 678.3, 656.8, 659.65, 656.35]}
+    )
+
+
+def _changes(ric: str, day: str, *factors: float) -> pd.DataFrame:
+    return pd.DataFrame({"Instrument": ric, "Capital Change Ex Date": day, "Adjustment Factor": list(factors)})
+
+
+def test_a_factor_repeated_on_one_day_counts_twice_only_where_the_price_says_so() -> None:
+    # Tech Mahindra: two actions of 0.5 on one day, the price x0.245 - both count (a ratio of 4)
+    closes = _tech_mahindra()
+    out = norm.capital_changes(
+        _changes("TEML.NS", "2015-03-19", 0.5, 0.5), closes, columns=fields.UK_CAPITAL_CHANGE_COLUMNS, days_after=3
+    )
+    assert out[["ex_date", "ratio", "verified"]].to_numpy().tolist() == [[pd.Timestamp("2015-03-19"), 4.0, True]]
+    # one consolidation answered three times (COEG, 2006): the price moved x5, not x125 - it counts once
+    days = pd.bdate_range("2006-01-16", periods=4)
+    coeg = pd.DataFrame({"ric": "COEG.L", "trade_date": days, "close": [10.0, 10.2, 51.0, 50.5]})
+    out = norm.capital_changes(
+        _changes("COEG.L", "2006-01-18", 5.0, 5.0, 5.0), coeg, columns=fields.UK_CAPITAL_CHANGE_COLUMNS, days_after=3
+    )
+    assert out[["ex_date", "ratio", "verified"]].to_numpy().tolist() == [[days[2], 0.2, True]]
+    # a price that fits the full product hardly better keeps the distinct factor (ID2A's x1.875 of 2003: 1.5 or 2.25)
+    days = pd.bdate_range("2003-05-20", periods=4)
+    id2a = pd.DataFrame({"ric": "ID2A.L", "trade_date": days, "close": [20.0, 20.0, 37.5, 36.5]})
+    out = norm.capital_changes(
+        _changes("ID2A.L", "2003-05-22", 1.5, 1.5), id2a, columns=fields.UK_CAPITAL_CHANGE_COLUMNS, days_after=3
+    )
+    assert out["ratio"].round(4).tolist() == [0.6667] and out["verified"].all()
+
+
+def test_india_confirms_a_split_only_on_a_day_the_price_moved_its_way() -> None:
+    # LSEG's 0.5 alone (one of Tech Mahindra's two actions): within a factor of 2, the flat 2015-03-23 (x0.968) was
+    # taken as its day four days late, beside the x4 the share count found on the 19th
+    closes = _tech_mahindra()
+    raw = _changes("TEML.NS", "2015-03-19", 0.5)
+    loose = norm.capital_changes(raw, closes, columns=fields.UK_CAPITAL_CHANGE_COLUMNS, days_after=3)
+    assert loose[["ex_date", "verified"]].to_numpy().tolist() == [[pd.Timestamp("2015-03-23"), True]]
+    # India's half of the ratio its way: the 23rd does not qualify, and the 19th misses 0.5 by more than a factor of 2
+    strict = norm.capital_changes(
+        raw, closes, columns=fields.UK_CAPITAL_CHANGE_COLUMNS, days_after=3, confirm_share=IN.split_confirm_share
+    )
+    assert strict[["ex_date", "verified"]].to_numpy().tolist() == [[pd.Timestamp("2015-03-19"), False]]
+    # a 1:1 bonus that halved the price is confirmed on its day (Reliance, 2017-09-07)
+    days = pd.to_datetime(["2017-09-05", "2017-09-06", "2017-09-07", "2017-09-08"])
+    reli = pd.DataFrame({"ric": "RELI.NS", "trade_date": days, "close": [1610.0, 1606.0, 818.0, 822.0]})
+    out = norm.capital_changes(
+        _changes("RELI.NS", "2017-09-07", 0.5),
+        reli,
+        columns=fields.UK_CAPITAL_CHANGE_COLUMNS,
+        days_after=3,
+        confirm_share=IN.split_confirm_share,
+    )
+    assert out[["ex_date", "ratio", "verified"]].to_numpy().tolist() == [[days[2], 2.0, True]]
+    assert IN.split_confirm_share > 0 and US.split_confirm_share == 0 and UK.split_confirm_share == 0
 
 
 def test_a_london_refresh_keeps_the_currency_each_price_is_quoted_in() -> None:

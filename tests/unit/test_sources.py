@@ -40,3 +40,18 @@ def test_a_refresh_starts_on_the_first_of_the_month_a_few_days_back() -> None:
     # a refresh that wrote prices before failing moves the newest price on: the rerun asks the same questions
     assert sources.refresh_start(dt.date(2026, 10, 30)) == sources.refresh_start(dt.date(2026, 10, 23))
     assert sources.refresh_start(dt.date(2026, 11, 4)) == dt.date(2026, 10, 1)  # never fewer than the overlap days
+
+
+def test_the_default_sources_load_each_markets_listings_before_its_estimates() -> None:
+    from equity_research.preferences import VendorPreferences  # noqa: PLC0415
+
+    order = VendorPreferences().sources  # the defaults, whatever EQR_SOURCES says on this machine
+    assert set(order) <= set(SOURCES)
+    for listings, estimates in (
+        ("refinitiv", "estimates"),
+        ("refinitiv_uk", "estimates_uk"),
+        ("refinitiv_in", "estimates_in"),
+    ):
+        assert order.index(listings) < order.index(estimates)  # estimates are asked of the market's own listings
+    assert order.index("refinitiv") < order.index("refinitiv_uk") < order.index("refinitiv_in")
+    assert order[-1] == "repository"  # its corrections read the prices the others loaded

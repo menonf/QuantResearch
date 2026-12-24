@@ -299,11 +299,15 @@ def vendor_returns(
     total: bool,
     vendors: tuple[str, ...] | None = None,
     id_type: str = "YAHOO",
+    days: pd.DatetimeIndex | None = None,
 ) -> pd.Series:
     """Daily returns of a benchmark found by its code (a Yahoo symbol; ``id_type="RIC"``: LSEG's, as London's levels).
 
     With dividends (``total``) or prices only; prices come from the first of ``vendors`` (default: the preferred
-    benchmark vendors) that has any for it.
+    benchmark vendors) that has any for it. ``days``: the market's trading days, so that a level printed on a holiday
+    is left out before returns are taken - kept, the next day's return would run from it (LSEG's Nifty 500 total
+    return on 2012-09-19, an NSE holiday: 28 % down, and 37 % up the day after), as ``load_universe_data`` leaves
+    such prints out of a universe's benchmark.
     """
     listing = cache.query(
         "SELECT entity_id FROM core.identifier WHERE entity_type = 'listing' AND id_type = ? AND value = ?",
@@ -327,6 +331,8 @@ def vendor_returns(
             [lid, vendor],
         )
         close = close_panel(bars)
+        if days is not None:
+            close = close[close.index.isin(days)]
         returns = total_returns(close, actions) if total else price_returns(close, actions)
         return returns[lid].dropna().rename(symbol)
     raise KeyError(f"{symbol}: no prices from {order}")

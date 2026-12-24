@@ -7,10 +7,10 @@ an index provider reports about bonds, every month end:
 * ``fixed_income.index_definition`` - an index (``H0A0``, ICE BofA US High Yield);
 * ``fixed_income.index_level`` - its official total-return level, the yardstick a rebuilt index is held against;
 * ``fixed_income.index_constituent`` - which bonds the index holds and at what weight;
-* ``fixed_income.bond_analytics`` - what is true of the bond whatever index holds it: terms, rating, price, spreads,
-  yields, durations, the month's returns;
+* ``fixed_income.bond_analytics`` - what is true of the bond whatever index holds it: terms, rating, industry, price,
+  spreads, yields, durations, the month's returns;
 * ``fixed_income.issuer_classification`` - what the provider says of the issuer, month by month: its four industry
-  levels and its country.
+  levels and its country (those of its largest bond, where its bonds disagree).
 
 Everything is **as reported** and keyed by the month end it is about, so files may arrive in any order and a file
 loaded twice writes nothing. Units are the provider's and named in the column: ``_pct`` percent, ``_bp`` basis points;
@@ -80,6 +80,12 @@ bond_analytics = sa.Table(
     sa.Column("maturity_date", sa.Date, nullable=True),
     sa.Column("rating", sa.String(8), nullable=True),
     sa.Column("subordination", sa.Unicode(32), nullable=True),
+    # the provider's four industry levels of the bond, widest first: ICE classifies each bond, and an issuer's bonds
+    # may sit in different industries (a financing subsidiary's, a bond that came with an acquisition)
+    sa.Column("sector", sa.Unicode(64), nullable=True),
+    sa.Column("industry_group", sa.Unicode(96), nullable=True),
+    sa.Column("industry", sa.Unicode(96), nullable=True),
+    sa.Column("sub_industry", sa.Unicode(128), nullable=True),
     sa.Column("price", sa.Float, nullable=True),
     sa.Column("accrued_interest", sa.Float, nullable=True),
     sa.Column("oas_bp", sa.Float, nullable=True),

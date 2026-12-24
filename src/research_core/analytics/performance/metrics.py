@@ -17,6 +17,9 @@ import pandas as pd
 
 from research_core.data.calendars import MONTHS, TRADING_DAYS
 
+#: The worst return a holding compounds at: all but nothing left (its logarithm stays finite).
+TOTAL_LOSS = -1.0 + 1e-12
+
 
 def performance(returns: pd.Series, *, periods_per_year: int = TRADING_DAYS) -> dict[str, float]:
     """CAGR, annualised volatility, Sharpe (no risk-free rate), max drawdown; ``periods_per_year`` returns a year."""
@@ -39,10 +42,12 @@ def decile_returns(score: pd.DataFrame, returns: pd.DataFrame, members: pd.DataF
 
     ``score`` is on decision dates; each date's members are ranked and the equal-weighted return of each tenth to the
     next decision date is compared with all scored members' (before costs). Columns ``excess`` (a year) and ``t`` -
-    a long-only book can only use the top; a score that works by spotting losers shows in the bottom.
+    a long-only book can only use the top; a score that works by spotting losers shows in the bottom. A return of
+    -100 % or worse (a bond's excess return in the month it defaulted, while Treasuries rose) compounds as a total loss,
+    rather than leaving the instrument out of its decile that period.
     """
     dates = pd.DatetimeIndex(score.index)
-    daily = returns.reindex(columns=score.columns).fillna(0.0)
+    daily = returns.reindex(columns=score.columns).fillna(0.0).clip(lower=TOTAL_LOSS)
     grown = pd.DataFrame(np.log1p(daily.to_numpy(dtype=float)), index=daily.index, columns=daily.columns).cumsum()
     at = grown.reindex(dates)
     nxt = (at.shift(-1) - at).apply(np.expm1).where(members.reindex(index=dates, columns=score.columns).astype(bool))
@@ -67,12 +72,19 @@ def monthly_pair(returns: pd.Series, benchmark: pd.Series) -> pd.DataFrame:
     return (1.0 + both).groupby(months).prod() - 1.0
 
 
-def periods_against(returns: pd.Series, benchmark: pd.Series, boundary: str | pd.Timestamp) -> pd.DataFrame:
+def periods_against(
+    returns: pd.Series,
+    benchmark: pd.Series,
+    boundary: str | pd.Timestamp,
+    *,
+    periods_per_year: int = TRADING_DAYS,
+) -> pd.DataFrame:
     """The book against ``benchmark`` before and from ``boundary`` (the hold-out's first day), one row each.
 
     Columns: ``months``, the book's ``cagr`` / ``vol`` / ``max_drawdown``, the ``benchmark_cagr``, and
     :func:`active_performance`'s measures, plus ``active_t`` - the t-statistic of the mean monthly difference (mean over
-    its standard error): with few months a large active return can still be noise.
+    its standard error): with few months a large active return can still be noise. ``periods_per_year`` is how many of
+    the series' returns make a year: a bond index's are monthly (12).
     """
     start = pd.Timestamp(boundary)
     rows = {}
@@ -81,13 +93,13 @@ def periods_against(returns: pd.Series, benchmark: pd.Series, boundary: str | pd
         pair = monthly_pair(r, b)
         diff = pair["r"] - pair["b"]
         t = float(diff.mean() / (diff.std() / np.sqrt(len(diff)))) if len(diff) > 1 and diff.std() > 0 else float("nan")
-        own = performance(r)
+        own = performance(r, periods_per_year=periods_per_year)
         rows[f"{label} {start:%Y-%m-%d}"] = {
             "months": len(diff),
             "cagr": own["cagr"],
             "vol": own["vol"],
             "max_drawdown": own["max_drawdown"],
-            "benchmark_cagr": performance(b)["cagr"],
+            "benchmark_cagr": performance(b, periods_per_year=periods_per_year)["cagr"],
             **active_performance(r, b),
             "active_t": t,
         }

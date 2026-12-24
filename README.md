@@ -196,6 +196,7 @@ same way, under `notebooks/fixed_income/` (listed after them).
 |---|---|---|
 | 2.1 | [S&P 500](notebooks/equity/2_index_replication/01_sp500.ipynb) | rebuilds the S&P 500 by market value and equally, against ^GSPC, SPY, ^SPXEW and RSP |
 | 2.2 | [FTSE All-Share](notebooks/equity/2_index_replication/02_ftse_all_share.ipynb) | rebuilds the FTSE All-Share and its three segments in pounds, against LSEG's index levels |
+| 2.3 | [India 500](notebooks/equity/2_index_replication/03_india_500.ipynb) | India's universe, derived by rule from NSE's largest companies (no vendor sells the membership), in three segments, against the Nifty 500 and its total return |
 
 **`3_investment_strategies/`** - strategies from simple to advanced, each backtested and registered
 
@@ -208,6 +209,8 @@ same way, under `notebooks/fixed_income/` (listed after them).
 | 3.5 | [S&P 500 GARP and QGARP](notebooks/equity/3_investment_strategies/05_sp500_garp_and_qgarp.ipynb) | the S&P 500 GARP index rebuilt from its published rules; Part 2 runs 3.6's QGARP on the same universe |
 | 3.6 | [QGARP](notebooks/equity/3_investment_strategies/06_qgarp.ipynb) | the QGARP strategy reconstructed from its rules, and a book of its best names against SPTM |
 | 3.7 | [Revised long-only](notebooks/equity/3_investment_strategies/07_revised_long_only.ipynb) | the review's revised specification ([docs/STRATEGY_REVIEW.md](docs/STRATEGY_REVIEW.md)), written down before it ran: once on the S&P 1500, then unchanged on the FTSE All-Share |
+| 3.8 | [Every strategy in every market](notebooks/equity/3_investment_strategies/08_strategies_across_markets.ipynb) | 3.1-3.7's headline versions, unchanged, on the S&P 1500, the FTSE All-Share and the India 500, 2004-2024; then the hold-out (2025-2026), opened once |
+| US, UK, India | [us/](notebooks/equity/3_investment_strategies/us/), [uk/](notebooks/equity/3_investment_strategies/uk/), [india/](notebooks/equity/3_investment_strategies/india/) | the same seven strategies, one notebook each per market (21 in all), from 2004 to the end of 2026 with no hold-out: performance against the market's benchmark, years and eras, holdings, signals |
 
 **`4_portfolio_analytics/`** - performance, risk and attribution of what the strategies hold
 
