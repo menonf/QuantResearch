@@ -84,7 +84,9 @@ class GarpConfig:
     universe: str = "SP500"
     start: str = "2009-01-01"
     end: str = "2024-12-31"
-    benchmark: str = "SPY"  # a fund's Yahoo symbol: measured with its dividends
+    # a fund's Yahoo symbol, measured with its dividends; None: the universe's own (London's and India's total-return
+    # levels - the S&P 500's own is the level without dividends, hence SPY)
+    benchmark: str | None = "SPY"
     growth_count: int = 150
     count: int = 75
     automatic: int = 60
@@ -322,7 +324,7 @@ def run_garp(cache: ResearchCache, config: GarpConfig, *, engine: Engine | None 
     result = run_backtest(
         book, returns, cost_bps=data.cost_bps, borrow_bps=data.borrow_bps, buy_tax_bps=data.buy_tax_bps
     )
-    benchmark = vendor_returns(cache, config.benchmark, total=True)
+    benchmark = data.benchmark if config.benchmark is None else vendor_returns(cache, config.benchmark, total=True)
     metrics, run_id = finish_run(
         result,
         benchmark,

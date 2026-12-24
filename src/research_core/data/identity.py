@@ -44,7 +44,7 @@ OPEN_START = pd.Timestamp("1900-01-01")
 US_MARKETS = frozenset({"XNYS", "XNAS", "XASE", "ARCX", "BATS"})
 #: Exchange -> the market its tickers are unique in: a country's exchanges share one set of tickers. A ticker of a
 #: listing on another exchange (or none recorded) is unique only with ``''``, as codes the same everywhere are.
-TICKER_MARKETS = {**dict.fromkeys(US_MARKETS, "US"), "XLON": "GB"}
+TICKER_MARKETS = {**dict.fromkeys(US_MARKETS, "US"), "XLON": "GB", "XNSE": "IN", "XBOM": "IN"}
 
 
 @dataclass

@@ -227,6 +227,15 @@ def find_batch(conn: Connection, *, vendor: str, dataset: str, source: str) -> B
     return None if row is None else get_batch(conn, int(row[0]))
 
 
+def dataset_batches(conn: Connection, *, vendor: str, dataset: str) -> list[Batch]:
+    """Every batch landed for a dataset, oldest first - a history landed in pieces (a build, then each refresh's)."""
+    b = schema.batch
+    ids = conn.execute(
+        sa.select(b.c.batch_id).where(b.c.vendor_id == vendor_id(vendor), b.c.dataset == dataset).order_by(b.c.batch_id)
+    ).all()
+    return [get_batch(conn, int(i)) for (i,) in ids]
+
+
 def recent_batch(conn: Connection, *, vendor: str, dataset: str, max_age_days: float) -> Batch | None:
     """The newest batch of a dataset fetched within ``max_age_days``, if any - a bulk file recent enough to reuse."""
     b = schema.batch

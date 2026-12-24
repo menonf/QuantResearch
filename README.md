@@ -196,18 +196,26 @@ same way, under `notebooks/fixed_income/` (listed after them).
 |---|---|---|
 | 2.1 | [S&P 500](notebooks/equity/2_index_replication/01_sp500.ipynb) | rebuilds the S&P 500 by market value and equally, against ^GSPC, SPY, ^SPXEW and RSP |
 | 2.2 | [FTSE All-Share](notebooks/equity/2_index_replication/02_ftse_all_share.ipynb) | rebuilds the FTSE All-Share and its three segments in pounds, against LSEG's index levels |
+| 2.3 | [India 500](notebooks/equity/2_index_replication/03_india_500.ipynb) | India's universe, derived by rule from NSE's largest companies (no vendor sells the membership), in three segments, against the Nifty 500 and its total return |
 
 **`3_investment_strategies/`** - strategies from simple to advanced, each backtested and registered
 
-| | Notebook | What it does |
+Each strategy has one notebook per market, in `us/` (S&P 1500), `uk/` (FTSE All-Share without closed-end funds) and
+`india/` (India 500): 21 in all, from 2004 to the end of 2026 with no hold-out, each showing performance against
+its market's benchmark, years and eras, holdings and signals. The settings are each strategy's headline version
+(`equity_research.strategies.markets`), designed on the S&P 1500 from 2004 to 2024; the single-market notebooks
+that designed them are in git history (commit `08f6f6a`).
+
+| | Strategy | What it does |
 |---|---|---|
-| 3.1 | [Multi-factor long-only](notebooks/equity/3_investment_strategies/01_multifactor_long_only.ipynb) | a long-only strategy on the S&P 1500, against SPTM, an equal-weight S&P 1500 and SPY |
-| 3.2 | [Long-only with extra signals](notebooks/equity/3_investment_strategies/02_long_only_extra_signals.ipynb) | four candidate signals (earnings surprise, residual momentum, free-cash-flow yield, accruals), each added to 3.1's portfolio |
-| 3.3 | [Learned value score](notebooks/equity/3_investment_strategies/03_long_only_learned_value.ipynb) | a machine-learned value score (after *Build Your Own AI Investor*), trained walk-forward, against the plain one |
-| 3.4 | [Multi-factor long-short](notebooks/equity/3_investment_strategies/04_multifactor_long_short.ipynb) | a beta-neutral long-short strategy; explains the run registry, the deflated Sharpe ratio and the hold-out |
-| 3.5 | [S&P 500 GARP and QGARP](notebooks/equity/3_investment_strategies/05_sp500_garp_and_qgarp.ipynb) | the S&P 500 GARP index rebuilt from its published rules; Part 2 runs 3.6's QGARP on the same universe |
-| 3.6 | [QGARP](notebooks/equity/3_investment_strategies/06_qgarp.ipynb) | the QGARP strategy reconstructed from its rules, and a book of its best names against SPTM |
-| 3.7 | [Revised long-only](notebooks/equity/3_investment_strategies/07_revised_long_only.ipynb) | the review's revised specification ([docs/STRATEGY_REVIEW.md](docs/STRATEGY_REVIEW.md)), written down before it ran: once on the S&P 1500, then unchanged on the FTSE All-Share |
+| 3.1 | Multi-factor long-only: [US](notebooks/equity/3_investment_strategies/us/01_multifactor_long_only.ipynb), [UK](notebooks/equity/3_investment_strategies/uk/01_multifactor_long_only.ipynb), [India](notebooks/equity/3_investment_strategies/india/01_multifactor_long_only.ipynb) | value, quality, momentum, low volatility and net issuance; the top 30 % held by market value, monthly |
+| 3.2 | With earnings surprise: [US](notebooks/equity/3_investment_strategies/us/02_earnings_surprise.ipynb), [UK](notebooks/equity/3_investment_strategies/uk/02_earnings_surprise.ipynb), [India](notebooks/equity/3_investment_strategies/india/02_earnings_surprise.ipynb) | 3.1 with a sixth signal: how far the latest quarter's earnings beat their own seasonal pattern |
+| 3.3 | With learned value: [US](notebooks/equity/3_investment_strategies/us/03_learned_value.ipynb), [UK](notebooks/equity/3_investment_strategies/uk/03_learned_value.ipynb), [India](notebooks/equity/3_investment_strategies/india/03_learned_value.ipynb) | 3.1 with a machine-learned value score (after *Build Your Own AI Investor*), trained walk-forward on the market's own data |
+| 3.4 | Multi-factor long-short: [US](notebooks/equity/3_investment_strategies/us/04_long_short.ipynb), [UK](notebooks/equity/3_investment_strategies/uk/04_long_short.ipynb), [India](notebooks/equity/3_investment_strategies/india/04_long_short.ipynb) | a beta-neutral book, long the top tenth and short the bottom tenth on four factors |
+| 3.5 | GARP rules: [US](notebooks/equity/3_investment_strategies/us/05_garp_rules.ipynb), [UK](notebooks/equity/3_investment_strategies/uk/05_garp_rules.ipynb), [India](notebooks/equity/3_investment_strategies/india/05_garp_rules.ipynb) | growth at a reasonable price by S&P's published GARP rules, rebalanced twice a year |
+| 3.6 | QGARP: [US](notebooks/equity/3_investment_strategies/us/06_qgarp.ipynb), [UK](notebooks/equity/3_investment_strategies/uk/06_qgarp.ipynb), [India](notebooks/equity/3_investment_strategies/india/06_qgarp.ipynb) | QGARP reconstructed from production's rules (rule set `gems-2026-11`): quality, growth, value and revisions within industry groups |
+| 3.7 | Revised long-only: [US](notebooks/equity/3_investment_strategies/us/07_revised_long_only.ipynb), [UK](notebooks/equity/3_investment_strategies/uk/07_revised_long_only.ipynb), [India](notebooks/equity/3_investment_strategies/india/07_revised_long_only.ipynb) | the review's revised specification ([docs/STRATEGY_REVIEW.md](docs/STRATEGY_REVIEW.md)), written down before it ran: a risk-model tilt of the cap-weighted universe within a 2 % tracking-error budget |
+| 3.8 | [Every strategy in every market](notebooks/equity/3_investment_strategies/strategies_across_markets.ipynb) | 3.1-3.7's headline versions, unchanged, side by side on the S&P 1500, the FTSE All-Share and the India 500, 2004-2024; then the hold-out (2025-2026), opened once |
 
 **`4_portfolio_analytics/`** - performance, risk and attribution of what the strategies hold
 

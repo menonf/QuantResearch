@@ -2,6 +2,7 @@
 
     report = load_ice(engine)                      # the folder named by EQR_ICE_DIR
     report = load_ice(engine, Path("..."))         # or any folder
+    report = reload_ice(engine)                    # every file loaded before, again, from the raw zone
 
 The files are downloads (one per index and month end, ``H0A0-01312019.xlsx``) that keep arriving, in any order:
 
@@ -10,10 +11,16 @@ The files are downloads (one per index and month end, ``H0A0-01312019.xlsx``) th
 2. **Who** - each of ICE's tickers is an issuer (``core.issuer``, code ``ICE``), each ISIN a bond (``core.listing``,
    instrument type ``bond``) with its CUSIP beside it. A bond's name and issuer follow the newest file that has it:
    an older file arriving later adds its month and leaves them alone.
-3. **What** - the month's analytics per bond, the index's weights per bond, and the issuer's industry levels and
-   country, each written change-only under the file's batch.
+3. **What** - the month's analytics per bond (its industry levels with them), the index's weights per bond, and the
+   issuer's industry levels and country, each written change-only under the file's batch.
 
-A file that cannot be read (a name without a month end, a missing column) is reported and skipped; the rest load.
+A file that cannot be read (a name without a month end, a missing column) is reported and skipped; the rest load. A
+weekend month end's file dated the Friday before (:func:`fixed_income_research.ingest.ice.month_end`) loads as that
+month end's, unless the month end has a file of its own.
+
+:func:`reload_ice` reads the files loaded before again, from their copies in the raw zone (the download folder need not
+hold them any more): after the tables or the rules have changed - a column added (each bond's industry, 2026-12-11) - it
+writes what is new, and an unchanged file writes nothing.
 """
 
 from __future__ import annotations
@@ -32,10 +39,11 @@ from fixed_income_research.data import schema
 from fixed_income_research.ingest import ice
 from fixed_income_research.ingest.reference import INDICES, ensure_indices
 from research_core.data import ops
+from research_core.data.db.schema import batch as batch_table
 from research_core.data.db.schema import vendor_id
 from research_core.data.db.upsert import upsert
 from research_core.data.identity import OPEN_START, add_identifiers, anchor_map, ensure_issuers, ensure_listings
-from research_core.data.raw_store import land_file, mark, status
+from research_core.data.raw_store import get_batch, land_file, mark, status
 from research_core.settings import SettingMissingError
 
 log = logging.getLogger(__name__)
@@ -69,14 +77,72 @@ def constituent_files(folder: Path) -> tuple[list[tuple[str, dt.date, Path]], di
             refused[path.name] = f"index {code} is not one we know (ingest/reference.py)"
             continue
         found.append((code, as_of, path))
+    # a weekend month end's Friday file stands in only while the month end has no file of its own: were both loaded,
+    # whichever came last would replace the other's month
+    dated_on = {(code, as_of) for code, as_of, path in found if ice.file_date(path.name)[1] == as_of}
+    for code, as_of, path in list(found):
+        if ice.file_date(path.name)[1] != as_of and (code, as_of) in dated_on:
+            refused[path.name] = f"{as_of} has a file of its own"
+            found.remove((code, as_of, path))
     return sorted(found, key=lambda f: (f[1], f[0])), refused
 
 
 def load_ice(engine: Engine, folder: Path | None = None) -> dict[str, Any]:
     """Run the steps of the module docstring; returns what was loaded, skipped and refused."""
     files, refused = constituent_files(folder or ice_folder())
-    report: dict[str, Any] = {
-        "files": len(files),
+    report = _report(len(files), refused)
+    with ops.job("load_ice", engine) as run:
+        with engine.begin() as conn:
+            indices = ensure_indices(conn)
+        for code, as_of, path in files:
+            with engine.begin() as conn:
+                batch = land_file(conn, vendor=VENDOR, dataset=DATASET, source=path.name, path=path)
+                if not batch.is_new and status(conn, batch.batch_id) == "normalized":
+                    report["already_loaded"] += 1
+                    continue
+                _load_file(
+                    conn, indices[code], as_of, path=path, name=path.name, batch_id=batch.batch_id, report=report
+                )
+        run.finish(rows=report["analytics"]["inserted"] + report["analytics"]["updated"], detail=report)
+    return report
+
+
+def reload_ice(engine: Engine) -> dict[str, Any]:
+    """Read every file loaded before again from the raw zone, oldest month first; returns what was written.
+
+    A month's newest file is read (a corrected file replaced its first one); what the tables already hold as the file
+    has it writes nothing, so only what the rules or the tables have gained since the file was loaded is written.
+    """
+    b = batch_table
+    with engine.connect() as conn:
+        landed = conn.execute(
+            sa.select(b.c.batch_id, b.c.source).where(
+                b.c.vendor_id == vendor_id(VENDOR), b.c.dataset == DATASET, b.c.status == "normalized"
+            )
+        ).all()
+    newest: dict[tuple[str, dt.date], tuple[int, str]] = {}
+    for batch_id, source in sorted(landed):
+        code, as_of = ice.parse_name(str(source))
+        newest[(code, as_of)] = (int(batch_id), str(source))
+    report = _report(len(newest), {})
+    with ops.job("reload_ice", engine) as run:
+        with engine.begin() as conn:
+            indices = ensure_indices(conn)
+        for (code, as_of), (batch_id, source) in sorted(newest.items(), key=lambda f: (f[0][1], f[0][0])):
+            with engine.begin() as conn:
+                path = get_batch(conn, batch_id).path
+                if not path.exists():
+                    report["refused"][source] = f"not in the raw zone ({path})"
+                    continue
+                _load_file(conn, indices[code], as_of, path=path, name=source, batch_id=batch_id, report=report)
+        run.finish(rows=report["analytics"]["inserted"] + report["analytics"]["updated"], detail=report)
+    return report
+
+
+def _report(files: int, refused: dict[str, str]) -> dict[str, Any]:
+    """A load's report before it has read anything."""
+    return {
+        "files": files,
         "loaded": 0,
         "already_loaded": 0,
         "refused": refused,
@@ -88,33 +154,28 @@ def load_ice(engine: Engine, folder: Path | None = None) -> dict[str, Any]:
         "constituents": {"inserted": 0, "updated": 0},
         "issuer_months": {"inserted": 0, "updated": 0},
     }
-    with ops.job("load_ice", engine) as run:
-        with engine.begin() as conn:
-            indices = ensure_indices(conn)
-        for code, as_of, path in files:
-            with engine.begin() as conn:
-                batch = land_file(conn, vendor=VENDOR, dataset=DATASET, source=path.name, path=path)
-                if not batch.is_new and status(conn, batch.batch_id) == "normalized":
-                    report["already_loaded"] += 1
-                    continue
-                try:
-                    month = ice.normalize(ice.read_constituents(path))
-                except ice.LayoutError as bad:
-                    mark(conn, batch.batch_id, "failed", str(bad)[:400])
-                    report["refused"][path.name] = str(bad)
-                    continue
-                written = write_month(conn, indices[code], as_of, month, batch.batch_id)
-                mark(conn, batch.batch_id, "normalized")
-            report["loaded"] += 1
-            for key in ("bonds_created", "issuers_created", "identifier_conflicts"):
-                report[key] += written[key]
-            report["issuers_disagreeing"] += month.issuers_disagreeing
-            for key in ("analytics", "constituents", "issuer_months"):
-                report[key]["inserted"] += written[key].inserted
-                report[key]["updated"] += written[key].updated
-            log.info("ice %s %s: %d bonds", code, as_of, len(month.bonds))
-        run.finish(rows=report["analytics"]["inserted"] + report["analytics"]["updated"], detail=report)
-    return report
+
+
+def _load_file(
+    conn: Connection, index_id: int, as_of: dt.date, *, path: Path, name: str, batch_id: int, report: dict[str, Any]
+) -> None:
+    """Read the file at ``path`` (downloaded as ``name``), write its month and mark its batch; adds to ``report``."""
+    try:
+        month = ice.normalize(ice.read_constituents(path, name))
+    except ice.LayoutError as bad:
+        mark(conn, batch_id, "failed", str(bad)[:400])
+        report["refused"][name] = str(bad)
+        return
+    written = write_month(conn, index_id, as_of, month, batch_id)
+    mark(conn, batch_id, "normalized")
+    report["loaded"] += 1
+    for key in ("bonds_created", "issuers_created", "identifier_conflicts"):
+        report[key] += written[key]
+    report["issuers_disagreeing"] += month.issuers_disagreeing
+    for key in ("analytics", "constituents", "issuer_months"):
+        report[key]["inserted"] += written[key].inserted
+        report[key]["updated"] += written[key].updated
+    log.info("ice %s %s: %d bonds", name, as_of, len(month.bonds))
 
 
 def write_month(
@@ -161,7 +222,12 @@ def write_month(
     )
     keys = pd.DataFrame({"listing_id": bonds["isin"].map(ids).astype(int), "vendor_id": vendor, "as_of_date": as_of})
     analytics = pd.concat(
-        [keys, bonds["ticker"].map(issuers).rename("issuer_id"), bonds[list(ice.ANALYTICS.values())]], axis=1
+        [
+            keys,
+            bonds["ticker"].map(issuers).rename("issuer_id"),
+            bonds[[*ice.ANALYTICS.values(), *ice.INDUSTRY.values()]],
+        ],
+        axis=1,
     )
     weights = pd.concat([keys.assign(index_id=index_id), bonds[list(ice.CONSTITUENT.values())]], axis=1)
     issuer_months = month.issuers.drop(columns=["ticker", "name"]).assign(

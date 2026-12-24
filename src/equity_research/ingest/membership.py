@@ -9,13 +9,17 @@
 * :func:`clip_to_first_trade` - no spell starts before the listing first traded. A vendor that replays today's
   members backwards dates a member with no join event to the start of its window: for a company that did not exist
   yet, the first day it traded is the earliest it can have joined.
+* :func:`rank_segments` / :func:`segment_spells` - indices no vendor supplies, derived by a size rule
+  (:class:`RankRule`: India's top 100 / next 150 / next 250 by free-float value, monthly, with buffers) from the
+  market's own prices and share counts, as membership spells.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 from pandas._libs.tslibs.nattype import NaTType
 
@@ -234,3 +238,167 @@ def close_at_delisting(rows: pd.DataFrame, last_day: pd.Series) -> tuple[pd.Data
     shut = end.isna() & last.notna() & (pd.to_datetime(rows["start_date"]) <= last)
     out = rows.assign(end_date=end.where(~shut, last + pd.Timedelta(days=1)))
     return out, int(shut.sum())
+
+
+# ---------------------------------------------------------------- indices derived by a rule (India)
+
+
+@dataclass(frozen=True)
+class RankRule:
+    """A size rule that derives a market's indices from its own prices and share counts (India, which LSEG has none of).
+
+    ``segments``: ``(index code, size)`` from the largest - disjoint indices filled in turn by rank. A member keeps its
+    index while its rank stays within ``buffer`` beyond the index's far edge (110 for the top 100), so a company
+    hovering at an edge does not move every month. Eligible at a month end: a share with prices for ``history_days``
+    trading days that traded on ``traded_share`` of them, and among the ``liquid_cut`` most traded (median daily value
+    over those days). Ranked by free-float value, or - in a month where free floats are known for fewer than
+    ``float_coverage`` of the eligible - by full value, so the two are never mixed in one ranking. The first month end
+    ranked is the first whose outstanding counts are known for ``count_coverage`` of the eligible: a count is used from
+    the day after its date and a build asks them from its first month, so its first month end has hardly any (India's
+    2000-01-31: 4 %, ranking 32 shares); once started, a month ranks what is known.
+    """
+
+    segments: tuple[tuple[str, int], ...]
+    buffer: float = 0.10
+    history_days: int = 126
+    traded_share: float = 0.90
+    liquid_cut: int = 1000
+    float_coverage: float = 0.90
+    count_coverage: float = 0.90
+
+    @property
+    def size(self) -> int:
+        """Members in all segments together."""
+        return sum(n for _, n in self.segments)
+
+
+def assign_segments(
+    rank: pd.Series, previous: Mapping[int, str], segments: Sequence[tuple[str, int]], buffer: float
+) -> dict[int, str]:
+    """``{listing_id: index code}`` for one month: each segment in turn takes its members from those not yet taken.
+
+    ``rank``: ``listing_id -> rank`` (1 the largest) of the eligible; ``previous``: last month's ``{listing_id: code}``.
+    A segment keeps last month's members still ranked within its far edge plus ``buffer`` (the best-ranked, if more than
+    it holds), then is filled to its size with the best-ranked of the rest.
+    """
+    order = rank.sort_values(kind="stable")
+    out: dict[int, str] = {}
+    edge = 0
+    for code, size in segments:
+        edge += size
+        reach = edge * (1.0 + buffer)
+        pool = [int(i) for i in order.index if int(i) not in out]
+        keep = [i for i in pool if previous.get(i) == code and order[i] <= reach][:size]
+        kept = set(keep)
+        fill = [i for i in pool if i not in kept][: size - len(keep)]
+        out |= dict.fromkeys(keep + fill, code)
+    return out
+
+
+def rank_segments(
+    close: pd.DataFrame,
+    volume: pd.DataFrame,
+    own: pd.DataFrame,
+    floated: pd.DataFrame,
+    *,
+    month_ends: Sequence[pd.Timestamp],
+    rule: RankRule,
+) -> pd.DataFrame:
+    """``[date, listing_id, index, rank, value, basis]``: each month end's members by :class:`RankRule`.
+
+    ``close``, ``volume``: ``day x listing_id`` (a day without a trade: no close, or no volume); ``own``, ``floated``:
+    ``month end x listing_id`` share counts in the shares of that day (outstanding, free float). ``basis`` says which
+    the month ranked by (``float`` or ``full``). A month end with too short a history before it is skipped, and so is
+    one before the first whose outstanding counts cover ``rule.count_coverage`` of the eligible.
+    """
+    cols = ["date", "listing_id", "index", "rank", "value", "basis"]
+    days = pd.DatetimeIndex(close.index)
+    listings = close.columns
+    c = close.to_numpy(dtype=float)
+    v = volume.reindex(index=days, columns=listings).to_numpy(dtype=float)
+    traded = ~np.isnan(c) & (np.nan_to_num(v) > 0)
+    worth = np.where(traded, np.nan_to_num(c) * np.nan_to_num(v), 0.0)
+    last_close = close.ffill().to_numpy(dtype=float)
+    priced = ~np.isnan(c)
+    first = np.where(priced.any(axis=0), priced.argmax(axis=0), len(days))
+    counted = np.vstack([np.zeros(len(listings)), np.cumsum(traded, axis=0)])
+    need = int(np.ceil(rule.traded_share * rule.history_days))
+    rows: list[pd.DataFrame] = []
+    previous: dict[int, str] = {}
+    for when in month_ends:
+        t = int(days.searchsorted(pd.Timestamp(when), side="right")) - 1
+        lo = t - rule.history_days + 1
+        if t < 0 or lo < 0:
+            continue
+        eligible = ((counted[t + 1] - counted[lo]) >= need) & (first <= lo)
+        if not eligible.any():
+            continue
+        liquidity = pd.Series(np.median(worth[lo : t + 1][:, eligible], axis=0), index=listings[eligible])
+        liquid = liquidity.rank(ascending=False, method="first") <= rule.liquid_cut
+        names = liquidity.index[liquid.to_numpy()]
+        px = pd.Series(last_close[t], index=listings)[names]
+        full = px * own.reindex(index=[when], columns=names).iloc[0]
+        free = px * floated.reindex(index=[when], columns=names).iloc[0]
+        if not rows and full.notna().mean() < rule.count_coverage:
+            continue  # counts not yet known for most: the index starts a month they are
+        basis = "float" if free.notna().mean() >= rule.float_coverage else "full"
+        value = (free if basis == "float" else full).dropna()
+        value = value[value > 0]
+        if value.empty:
+            continue
+        rank = value.rank(ascending=False, method="first").astype(int)
+        chosen = assign_segments(rank, previous, rule.segments, rule.buffer)
+        previous = chosen
+        ids = list(chosen)
+        rows.append(
+            pd.DataFrame(
+                {
+                    "date": pd.Timestamp(when),
+                    "listing_id": ids,
+                    "index": [chosen[i] for i in ids],
+                    "rank": rank[ids].to_numpy(),
+                    "value": value[ids].to_numpy(),
+                    "basis": basis,
+                }
+            )
+        )
+    if not rows:
+        return pd.DataFrame(columns=cols)
+    return pd.concat(rows, ignore_index=True)[cols]
+
+
+def segment_spells(assigned: pd.DataFrame, month_ends: Sequence[pd.Timestamp], last_trade: pd.Series) -> pd.DataFrame:
+    """``[index, listing_id, start_date, end_date]``: :func:`rank_segments`' months as membership spells.
+
+    A month end's members hold from the day after it until the day after the next month end (``end_date`` exclusive);
+    the latest month's are still members (NaT). Months in a row in one index make one spell. A listing that stopped
+    trading (``last_trade``: ``listing_id`` -> its last day, retired listings only) is a member until the day after its
+    last trade; a spell that would start after it is dropped.
+    """
+    cols = ["index", "listing_id", "start_date", "end_date"]
+    if assigned.empty:
+        return pd.DataFrame(columns=cols)
+    ends = sorted(pd.Timestamp(m) for m in month_ends)
+    after = {m: (ends[i + 1] if i + 1 < len(ends) else None) for i, m in enumerate(ends)}
+    one_day = pd.Timedelta(days=1)
+    spells: list[tuple[str, int, pd.Timestamp, pd.Timestamp | None]] = []
+    a = assigned.assign(date=pd.to_datetime(assigned["date"])).sort_values(["listing_id", "date"])
+    for keys, group in a.groupby(["listing_id", "index"], sort=False):
+        listing_id, code = keys
+        dates = list(group["date"])
+        start = prev = dates[0]
+        for d in [*dates[1:], None]:
+            if d is not None and after.get(prev) == d:
+                prev = d
+                continue
+            nxt = after.get(prev)
+            spells.append((str(code), int(str(listing_id)), start + one_day, None if nxt is None else nxt + one_day))
+            if d is not None:
+                start = prev = d
+    out = pd.DataFrame(spells, columns=cols)
+    out["end_date"] = pd.to_datetime(out["end_date"])
+    last = pd.to_datetime(out["listing_id"].map(last_trade)) + one_day
+    stop = last.notna() & (out["end_date"].isna() | (out["end_date"] > last))
+    out["end_date"] = out["end_date"].where(~stop, last)
+    out = out[out["end_date"].isna() | (out["end_date"] > out["start_date"])]
+    return out.sort_values(["index", "listing_id", "start_date"]).reset_index(drop=True)

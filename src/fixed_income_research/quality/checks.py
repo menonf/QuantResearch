@@ -75,6 +75,19 @@ BOND_CHECKS: tuple[Check, ...] = (
         describe="Index members with no analytics on the same month end",
     ),
     Check(
+        name="bond_months_without_industry",
+        sql=(
+            "SELECT CAST(COUNT(*) AS FLOAT) FROM (SELECT as_of_date FROM fixed_income.bond_analytics "
+            "GROUP BY as_of_date HAVING COUNT(sector) = 0) m"
+        ),
+        warn=0,
+        fail=0,
+        higher_is_better=False,
+        describe=(
+            "Month ends whose bonds have no industry of their own (loaded before it was kept: run fir reload-ice)"
+        ),
+    ),
+    Check(
         name="bonds_without_issuer",
         sql="SELECT CAST(COUNT(*) AS FLOAT) FROM core.listing WHERE instrument_type = 'bond' AND issuer_id IS NULL",
         warn=0,

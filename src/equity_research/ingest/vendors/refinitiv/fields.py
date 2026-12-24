@@ -237,8 +237,12 @@ YEARLY_ACTUALS = {"Frq": "FY", "Period": "FY0"}
 #   dollars (Shell, HSBC);
 # * no CUSIP - ISIN and SEDOL; a RIC's root is not the ticker for 118 of the 525 (``SJP.L`` is STJ, ``VNHq.L`` is no
 #   share class Q): ``TR.ExchangeTicker`` is;
-# * investment trusts have no GICS; their TRBC industry is "UK Investment Trusts". ``TR.RegCountryCode`` is where a
-#   company is incorporated (Glencore: JE - stamp duty follows it), ``TR.OrganizationID`` its PermID;
+# * investment trusts have no GICS; their TRBC industry is "UK Investment Trusts" - or "Closed End Funds" for 84 London
+#   RICs (checked 2026-12-24 in the landed answers), mostly funds incorporated in Guernsey or Jersey (HICL, VinaCapital
+#   Vietnam, BH Macro, NextEnergy Solar, Renewables Infrastructure Group - whose GICS is even Utilities): both are
+#   closed-end funds. "Investment Holding Companies" is not one: it is mostly operating companies bought out (Safeway,
+#   Greene King) that LSEG files today as their buyer's holding shell. ``TR.RegCountryCode`` is where a company is
+#   incorporated (Glencore: JE - stamp duty follows it), ``TR.OrganizationID`` its PermID;
 # * most companies report half-years: ``Frq=FQ`` answers only the revenue of trading updates (Tesco: nothing),
 #   ``Frq=FS`` six-month figures (the second half is the year less the first). ``TR.F.*`` fields with
 #   ``ReportingState=Orig`` answer figures as first reported (Tesco's FY2013 net income 124m, restated 28m), revenue
@@ -252,7 +256,7 @@ YEARLY_ACTUALS = {"Frq": "FY", "Period": "FY0"}
 UK_MEMBERSHIP_CHAINS = {"FTSE100": ".FTSE", "FTSE250": ".FTMC", "FTSESC": ".FTSC"}
 UK_HISTORY_FIELDS = ["OFF_CLOSE", "ACVOL_UNS"]
 PRICE_CURRENCY_FIELDS = [*DAILY_FIELDS, "TR.PriceClose.currency"]
-#: The company's PermID, country of incorporation and TRBC industry (which names investment trusts).
+#: The company's PermID, country of incorporation and TRBC industry (which names closed-end funds).
 UK_COMPANY_FIELDS = ["TR.OrganizationID", "TR.RegCountryCode", "TR.TRBCIndustry"]
 UK_COMPANY_COLUMNS = {
     "Organization PermID": "permid",
@@ -260,6 +264,9 @@ UK_COMPANY_COLUMNS = {
     "TRBC Industry Name": "trbc_industry",
 }
 INVESTMENT_TRUST_INDUSTRY = "UK Investment Trusts"
+CLOSED_END_FUND_INDUSTRY = "Closed End Funds"
+#: The TRBC industries of closed-end funds: listings typed ``fund``, index members that research leaves out.
+FUND_INDUSTRIES = frozenset({INVESTMENT_TRUST_INDUSTRY, CLOSED_END_FUND_INDUSTRY})
 DIVIDEND_CURRENCY_FIELDS = [*DIVIDEND_FIELDS, "TR.DivUnadjustedGross.currency"]
 #: Half-years, as first reported, in pounds at each period's rate.
 UK_STATEMENT_PARAMS = {"Period": "FS0", "Frq": "FS", "Curn": "GBP", "ReportingState": "Orig"}
@@ -337,6 +344,89 @@ FX_RICS = {
     "DKK": ("DKK=", False),
     "HKD": ("HKD=", False),
     "GEL": ("GEL=", False),  # Georgian lari: London-listed Georgian banks' dividends (checked live 2026-11-01)
+    "INR": ("INR=", False),  # rupees per dollar (43.4 in January 2000, checked live 2026-12-22)
+}
+
+# ---------------------------------------------------------------- India: the National Stock Exchange
+# Checked live 2026-12-22 (``eqr probe-lseg-in`` repeats the checks):
+# * no index membership at all: ``0#.NIFTY500`` cannot be resolved, ``0#.NSEI`` / ``TR.IndexConstituentRIC`` and the
+#   change events answer nothing - India's universe is derived from LSEG's own prices and counts by a rule
+#   (``ingest.membership.rank_segments``), stored under the repository;
+# * listed shares come from a screen (3,567 NSE RICs, 3,359 of them ordinary shares by ISIN: ``INE`` + the issuer +
+#   ``01``; their instrument type is ``ORD`` or ``FULLPAID``, never only ``ORD``); delisted ones from LSEG's search -
+#   screens list retired RICs as matured fund units and rights. The search's ``RCSAssetCategoryLeaf eq 'Ordinary
+#   Share'`` matches "Fully Paid Ordinary Share" too, and leaves out the expired futures that otherwise fill each
+#   month (2023: 2,662 rows, 155 of them shares): 1,478 plain share RICs retired 1999-2026. A search costs one request.
+#   A retired share comes with variants of the same ISIN (``HDFCau.NS^G23``, ``HDFCta``, ``HDFCol``, ``HDFC.NSf``):
+#   only the plain RIC is a share line;
+# * ``TRDPRC_1`` is empty: histories ask ``OFF_CLOSE`` (NSE's closing price, the volume-weighted price of the last
+#   half hour), from January 2000, for retired RICs too, a whole 11-year window in one request. Histories include
+#   NSE's weekend sessions - Diwali's Muhurat hour (Sunday 2016-10-30), Budget day (Saturday 2015-02-28), Saturday
+#   2014-03-22 - for every share and level; ``get_data`` does not;
+# * ``TR.PriceClose`` and ``TR.Volume`` come back adjusted even with ``Adjusted=0`` (Reliance 2000-01-03: 21.43 against
+#   its official close of 251.7, the volume x8) - but after a line's last capital change they equal ``OFF_CLOSE`` /
+#   ``ACVOL_UNS`` bar for bar, so a refresh takes them only where they equal the closes already stored;
+# * an Indian ISIN changes at a face-value split while the RIC and the NSE symbol stay; ``TR.ISIN`` with its ``.date``
+#   over a range answers each ISIN and the day it took effect (Asian Paints INE021A01018 from 1998-08-04, INE021A01026
+#   from 2013-07-29; HDFC Bank three) - stored as dated codes. An ISIN given as the instrument answers its RIC, a
+#   retired one too (``TR.RIC``: INE001A01036 is ``HDFC.NS^G23``);
+# * no CUSIP; ``TR.ExchangeTicker`` is the NSE symbol (``RELI.NS`` is RELIANCE); PermID and incorporation as London;
+# * dividends in rupees; capital changes by ex-date (``TR.CAExDate``): bonus issues 0.5 (Reliance 2009, 2017, 2024),
+#   demergers (0.757 in 2006, 0.912 in 2023), a rights issue (0.991 in 2020). Two actions of one factor on one day come
+#   as two equal rows (Tech Mahindra 2015-03-19: a face-value split and a 1:1 bonus, 0.5 and 0.5 - its price x0.245),
+#   and some bonuses are missing (Motherson Sumi's 1:2 of 2013-12-20: x0.687, no row) - found by the trial build;
+# * monthly share counts and free float from 2000, retired RICs too. ``TR.CompanyMarketCap`` is the official close
+#   times the line's own count of its day, never restated (Reliance 2017-08-31: 1,594.5 x 3,251,902,354 = 5.185e12;
+#   unchanged by the bonus that doubled the count in September) - the screen ranks candidates by it;
+# * ``TR.F.*`` with ``ReportingState=Orig`` answers quarters (the fourth too) that add up to the year as reported
+#   (Reliance FY2015 net income 235,660m both ways). First reported is standalone before about FY2020 and
+#   consolidated after - consolidated quarterly results became compulsory in 2019 (``Rsdt`` answers consolidated:
+#   Reliance's FY2016 net income 276,300m first reported, 297,450m restated). Balance sheets are half-yearly;
+#   announcement dates cover about two thirds of quarters before 2013, and a date LSEG lines up with the wrong quarter
+#   is a year late, never early;
+# * I/B/E/S answers in rupees (``Curn=INR`` changes nothing);
+# * levels: ``.NSEI`` from 1995, ``.BSESN`` 1990, ``.NIFTY500`` 1991, ``.NIF500TRI`` (Nifty 500 with dividends) 1995,
+#   ``.NIFTY100`` 2005-11, ``.NISM250`` (Smallcap 250) 2005-04, ``.NIMI150`` (Midcap 150) only from 2019-01.
+IN_SCREEN = 'SCREEN(U(IN(Equity(active,public,primary))),IN(TR.ExchangeMarketIdCode,"XNSE"))'
+IN_SCREEN_FIELDS = ["TR.ISIN", "TR.ExchangeTicker", "TR.CommonName", "TR.InstrumentTypeCode"]
+IN_SCREEN_COLUMNS = {
+    "ISIN": "isin",
+    "Exchange Ticker": "ticker",
+    "Company Common Name": "name",
+    "Instrument Type Code": "instrument_type_code",
+}
+#: LSEG search (``ld.discovery.search``): the view, the columns and the filter of retired NSE shares in a window.
+IN_SEARCH_VIEW = "EQUITY_QUOTES"
+IN_SEARCH_SELECT = "RIC,DTSubjectName,TickerSymbol,IssueISIN,ExchangeCode,AssetState,RetireDate,RCSAssetCategoryLeaf"
+IN_SEARCH_FILTER = (
+    "ExchangeCode eq 'NSI' and AssetState eq 'DC' and RCSAssetCategoryLeaf eq 'Ordinary Share' "
+    "and RetireDate ge {lo} and RetireDate lt {hi}"
+)
+IN_SEARCH_COLUMNS = {"RIC": "ric", "IssueISIN": "isin", "TickerSymbol": "ticker", "DTSubjectName": "name"}
+#: The most rows one search answers: a window that reaches it is asked again in parts.
+SEARCH_TOP = 10_000
+#: An Indian company's ordinary shares: ``INE``, four characters of issuer, security type ``01``, serial, check digit.
+IN_ORDINARY_ISIN = r"INE[0-9A-Z]{4}01[0-9A-Z]{2}[0-9]"
+#: A share line's own RIC: no variant letters (``_r`` rights, ``_p`` partly paid, ``au``/``ta``/``ol`` auction and
+#: odd-lot books, ``.NSf``), no futures (``:NS``).
+IN_PLAIN_RIC = r"[A-Z0-9]+\.NS(\^[A-L]\d{2})?"
+IN_HISTORY_FIELDS = ["OFF_CLOSE", "ACVOL_UNS"]
+IN_CAP_FIELDS = ["TR.CompanyMarketCap", "TR.CompanyMarketCap.date"]
+IN_CAP_COLUMNS = {"Company Market Cap": "value", "Date": "as_of_date"}
+ISIN_HISTORY_FIELDS = ["TR.ISIN", "TR.ISIN.date"]
+ISIN_HISTORY_COLUMNS = {"ISIN": "isin", "Date": "valid_from"}
+#: Quarters and years as first reported, in rupees.
+IN_STATEMENT_PARAMS = {"Period": "FQ0", "Frq": "FQ", "Curn": "INR", "ReportingState": "Orig"}
+IN_YEARLY_PARAMS = {"Period": "FY0", "Frq": "FY", "Curn": "INR", "ReportingState": "Orig"}
+#: Our code -> the level's RIC: the benchmarks of the India universes, and the market's best-known levels.
+IN_LEVELS = {
+    "NIFTY500_TR": ".NIF500TRI",
+    "NIFTY500": ".NIFTY500",
+    "NIFTY100": ".NIFTY100",
+    "NIFTYMID150": ".NIMI150",
+    "NIFTYSMALL250": ".NISM250",
+    "NIFTY50": ".NSEI",
+    "SENSEX": ".BSESN",
 }
 
 

@@ -22,6 +22,11 @@ SPLIT_FACTOR_BAND = (0.85, 1 / 1.2)
 #: 2. A distressed company's reverse split moves its price only roughly by the ratio (AIG's 1-for-20 of 2009: x15.6;
 #: Chesapeake's 1-for-200 of 2020: x125); a phantom split misses by its whole ratio (Covidien's "100-for-1": x1.03).
 SPLIT_TOLERANCE = float(np.log(2.0))
+#: A factor LSEG repeats on one day counts twice only where the full product fits the price this many times more
+#: closely (log) than the distinct factors: Tech Mahindra's two 0.5s of 2015-03-19 fit its x0.245 within 0.02 as 0.25
+#: and 0.66 off as 0.5; ID2A's two 1.5s of 2003-05-22 fit its x1.875 hardly better as 2.25 (0.18) than as 1.5 (0.22) -
+#: and its share count, down tenfold, says neither.
+FULL_PRODUCT_MARGIN = 2.0
 #: A one-day move of the price this large, either way (log): a split's, or a collapse, or a bad price (the quality
 #: gate ``unexplained_price_jumps`` uses the same 2.5x).
 JUMP = float(np.log(2.5))
@@ -126,13 +131,18 @@ def members_today(snapshot: pd.DataFrame) -> list[str]:
 # ---------------------------------------------------------------- listings
 
 
+#: What a market's shares are priced in, where its exchange says it (US listings: their country, dollars).
+MIC_CURRENCY = {"XLON": PENCE, "XNSE": "INR", "XBOM": "INR"}
+
+
 def instruments(raw: pd.DataFrame, *, level_currency: str = "USD") -> pd.DataFrame:
     """``[ric, name, isin, sedol, cusip, country, currency, ticker]``, one row per RIC, blanks as None.
 
     An index RIC's attributes describe its publisher (``.SPX``: Cboe Exchange Inc, with Cboe's ISIN), so they are
     blanked and its currency is ``level_currency``. A US ticker is the RIC's own (``BRKb.N`` -> ``BRK.B``, where LSEG
-    writes ``BRK B``) and trades in dollars; a London ticker is LSEG's (``SJP.L`` is STJ: London RICs do not spell
-    their tickers) and trades in pence - ``GBX``, never ``GBp``, which a case-blind database reads as pounds.
+    writes ``BRK B``) and trades in dollars; where RICs do not spell tickers (:data:`~.rics.OWN_TICKER_MICS`: ``SJP.L``
+    is STJ, ``RELI.NS`` RELIANCE) the ticker is LSEG's. London trades in pence - ``GBX``, never ``GBp``, which a
+    case-blind database reads as pounds - and India in rupees (:data:`MIC_CURRENCY`).
     """
     out = _take(raw, f.INSTRUMENT_COLUMNS, "instruments")
     for col in out.columns[1:]:
@@ -140,11 +150,153 @@ def instruments(raw: pd.DataFrame, *, level_currency: str = "USD") -> pd.DataFra
     index = out["ric"].map(rics.is_index)
     for col in ("name", "isin", "sedol", "cusip", "ticker"):
         out[col] = out[col].where(~index, None)
-    london = out["ric"].map(rics.exchange_mic).eq("XLON")
-    out["ticker"] = out["ticker"].where(london, out["ric"].map(rics.ticker)).where(~index, None)
-    currency = pd.Series(None, index=out.index, dtype="object")
-    out["currency"] = currency.mask(out["country"].eq("US"), "USD").mask(london, PENCE).mask(index, level_currency)
+    mic = out["ric"].map(rics.exchange_mic)
+    own = mic.isin(rics.OWN_TICKER_MICS)
+    out["ticker"] = out["ticker"].where(own, out["ric"].map(rics.ticker)).where(~index, None)
+    currency = pd.Series(None, index=out.index, dtype="object").mask(out["country"].eq("US"), "USD")
+    by_exchange = mic.map(MIC_CURRENCY)
+    out["currency"] = by_exchange.where(by_exchange.notna(), currency).mask(index, level_currency)
     return out.drop_duplicates("ric").reset_index(drop=True)
+
+
+# ---------------------------------------------------------------- India: the shares there are, listed and delisted
+
+
+def _ordinary(isin: pd.Series) -> pd.Series:
+    return isin.astype("string").str.fullmatch(f.IN_ORDINARY_ISIN).fillna(False).astype(bool)
+
+
+def _plain(ric: pd.Series) -> pd.Series:
+    return ric.astype("string").str.fullmatch(f.IN_PLAIN_RIC).fillna(False).astype(bool)
+
+
+def nse_shares(raw: pd.DataFrame) -> pd.DataFrame:
+    """``[ric, isin, ticker, name]``: the ordinary shares among the screen's NSE listings (:data:`~.fields.IN_SCREEN`).
+
+    An ordinary share has an ``INE...01...`` ISIN (:data:`~.fields.IN_ORDINARY_ISIN`) and a plain RIC; the funds, ETFs
+    and units listed beside them have other ISINs.
+    """
+    out = _take(raw, f.IN_SCREEN_COLUMNS, "NSE screen")
+    for col in out.columns[1:]:
+        out[col] = rics.blank_to_none(out[col])
+    keep = _ordinary(out["isin"]) & _plain(out["ric"])
+    return out.loc[keep, ["ric", "isin", "ticker", "name"]].drop_duplicates("ric").reset_index(drop=True)
+
+
+def delisted_shares(raw: pd.DataFrame) -> pd.DataFrame:
+    """``[ric, isin, ticker, name]``: the share lines among a search's retired NSE RICs (``fields.IN_SEARCH_FILTER``).
+
+    Only a plain RIC is a share line - not its auction or odd-lot books (``HDFCau.NS^G23``, ``HDFC.NSf^G23``), which
+    carry the same ISIN. Its ISIN is an ordinary share's, or blank (33 of the 1,478 retired 1999-2026, every one an
+    ordinary share by LSEG's own category).
+    """
+    cols = ["ric", "isin", "ticker", "name"]
+    if raw.empty:
+        return pd.DataFrame(columns=cols)
+    missing = [c for c in f.IN_SEARCH_COLUMNS if c not in raw.columns]
+    if missing:
+        raise MissingColumnsError(f"LSEG search: no column(s) {missing}; it sent {list(raw.columns)}")
+    out = raw[list(f.IN_SEARCH_COLUMNS)].rename(columns=f.IN_SEARCH_COLUMNS)
+    for col in cols[1:]:
+        out[col] = rics.blank_to_none(out[col])
+    keep = _plain(out["ric"]) & (_ordinary(out["isin"]) | out["isin"].isna())
+    return out.loc[keep, cols].drop_duplicates("ric").reset_index(drop=True)
+
+
+def company_values(raw: pd.DataFrame) -> pd.DataFrame:
+    """``[ric, as_of_date, value]``: a company's market value at each month end (:data:`~.fields.IN_CAP_FIELDS`).
+
+    A retired RIC's values after the month it ended (its ``^`` suffix) are left out, should LSEG repeat its last one.
+    """
+    out = _take(raw, f.IN_CAP_COLUMNS, "company values")
+    out = out.assign(as_of_date=_dates(out["as_of_date"]), value=pd.to_numeric(out["value"], errors="coerce"))
+    out = out.dropna().query("value > 0")
+    ended = out["ric"].map(lambda r: rics.retired_on(str(r))).astype("datetime64[ns]") + pd.offsets.MonthEnd(1)
+    out = out[ended.isna() | (out["as_of_date"] <= ended)]
+    return out.drop_duplicates(["ric", "as_of_date"]).reset_index(drop=True)
+
+
+def candidate_spans(values: pd.DataFrame, cut: int, history_days: int) -> pd.DataFrame:
+    """``[ric, first, last]``: the days each candidate's prices are needed for, from monthly company values.
+
+    A candidate is among the ``cut`` largest at some month end, by its company's value - more than the universe
+    ranks by its smaller free-float value, so every member is a candidate (the audit's ``in_screen_margin`` proves it
+    month by month). Its prices are needed from ``history_days`` before its first such month end (momentum's year)
+    to a month after its last, when the rule sees it leave.
+    """
+    if values.empty:
+        return pd.DataFrame(columns=["ric", "first", "last"])
+    v = values.assign(month=values["as_of_date"].dt.to_period("M"))
+    v = v.sort_values("as_of_date").drop_duplicates(["ric", "month"], keep="last")
+    inside = v[v.groupby("month")["value"].rank(ascending=False, method="first") <= cut]
+    spans = inside.groupby("ric")["month"].agg(["min", "max"])
+    first = spans["min"].dt.to_timestamp(how="end").dt.normalize() - pd.Timedelta(days=history_days)
+    last = spans["max"].dt.to_timestamp(how="end").dt.normalize() + pd.offsets.MonthEnd(1)
+    return pd.DataFrame({"ric": spans.index, "first": first.to_numpy(), "last": last.to_numpy()}).reset_index(drop=True)
+
+
+def isin_history(raw: pd.DataFrame) -> pd.DataFrame:
+    """``[ric, isin, valid_from, valid_to]``: each ISIN a line had and when (:data:`~.fields.ISIN_HISTORY_FIELDS`).
+
+    An Indian ISIN changes at a face-value split while the RIC stays (Asian Paints, 2013); each holds until the next
+    begins (``valid_to`` exclusive, open for the latest). Two ISINs can begin on one day (Birla Cotsyn's 2026-07-14:
+    an ordinary ISIN and an ``IN8`` one): the line holds one of them, the ordinary share's where there is one, and
+    the other is dropped rather than given a validity that ends the day it starts.
+    """
+    out = _take(raw, f.ISIN_HISTORY_COLUMNS, "ISIN history")
+    out = out.assign(isin=rics.blank_to_none(out["isin"]), valid_from=_dates(out["valid_from"])).dropna()
+    out["ordinary"] = out["isin"].astype(str).str.fullmatch(f.IN_ORDINARY_ISIN)
+    out = out.sort_values(["ric", "valid_from", "ordinary", "isin"]).drop_duplicates(["ric", "isin"], keep="first")
+    out = out.drop_duplicates(["ric", "valid_from"], keep="last")  # one a day: the ordinary share's, sorted last
+    out["valid_to"] = out.groupby("ric")["valid_from"].shift(-1)
+    return out[["ric", "isin", "valid_from", "valid_to"]].reset_index(drop=True)
+
+
+def isin_groups(attrs: pd.DataFrame, history: pd.DataFrame) -> pd.Series:
+    """``ric -> key``: RICs that ever shared an ISIN get one key (the smallest ISIN of their group); others none.
+
+    ``attrs``: ``[ric, isin]`` (today's ISIN); ``history``: :func:`isin_history`. A share line's code and ISIN can
+    change apart: a symbol change retires the RIC and keeps the ISIN, a face-value split changes the ISIN and keeps the
+    RIC (Asian Paints, 2013), and both together leave a retired RIC whose ISIN is only in the live one's history.
+    """
+    pairs = pd.concat([attrs[["ric", "isin"]], history[["ric", "isin"]]], ignore_index=True).dropna().drop_duplicates()
+    parent: dict[str, str] = {}
+
+    def root(x: str) -> str:
+        while parent.setdefault(x, x) != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for ric, isin in zip(pairs["ric"].astype(str), pairs["isin"].astype(str), strict=True):
+        a, b = root(f"r:{ric}"), root(f"i:{isin}")
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+    isins: dict[str, list[str]] = {}
+    for isin in pairs["isin"].astype(str).unique():
+        isins.setdefault(root(f"i:{isin}"), []).append(isin)
+    key = {r: min(isins[r]) for r in isins}
+    rics_ = attrs["ric"].astype(str)
+    return pd.Series([key.get(root(f"r:{r}")) for r in rics_], index=rics_.to_numpy(), dtype="object")
+
+
+def dated_isins(attrs: pd.DataFrame, history: pd.DataFrame) -> pd.DataFrame:
+    """``[ric, value, valid_from, valid_to]``: each RIC's ISINs as identifiers, dated where LSEG's history dates them.
+
+    A line's first ISIN holds from the start (``valid_from`` None: the identifiers' open start), each later one from
+    the day it took effect; a RIC LSEG gives no history for keeps today's ISIN undated.
+    """
+    h = history.sort_values(["ric", "valid_from"])
+    first = h.groupby("ric").cumcount() == 0
+    dated = h.assign(
+        valid_from=pd.to_datetime(h["valid_from"]).where(~first), valid_to=pd.to_datetime(h["valid_to"])
+    ).rename(columns={"isin": "value"})
+    plain = attrs.loc[~attrs["ric"].isin(set(h["ric"])), ["ric", "isin"]].dropna().rename(columns={"isin": "value"})
+    undated = pd.Series(pd.NaT, index=plain.index, dtype="datetime64[ns]")
+    plain = plain.assign(valid_from=undated, valid_to=undated)
+    cols = ["ric", "value", "valid_from", "valid_to"]
+    parts = [p[cols] for p in (dated, plain) if not p.empty]
+    return pd.concat(parts, ignore_index=True) if parts else plain[cols]
 
 
 def domicile(raw: pd.DataFrame) -> pd.DataFrame:
@@ -186,15 +338,15 @@ def listings(attrs: pd.DataFrame, classes: pd.DataFrame | None = None) -> pd.Dat
     ``issuer_anchor``. A company registered abroad has no CUSIP (Linde, Aon: Irish ISINs), so ``issuer_isin``
     names it by its share's ISIN instead - the pipeline creates those companies under that code. Where ``attrs``
     carries :func:`companies`' columns (London), ``issuer_permid`` names a company without a CUSIP by LSEG's PermID -
-    one company whatever its share lines' ISINs - and an investment trust is a ``fund``, not an equity. An index
-    level has no company.
+    one company whatever its share lines' ISINs - and a closed-end fund (an investment trust, a Guernsey fund:
+    :data:`~.fields.FUND_INDUSTRIES`) is a ``fund``, not an equity. An index level has no company.
     """
     a = attrs.merge(classes, on="ric", how="left") if classes is not None else attrs
     index = a["ric"].map(rics.is_index)
     cusips = [None if i else rics.cusip6(c, s) for i, c, s in zip(index, a["cusip"], a["isin"], strict=True)]
     nothing = pd.Series(None, index=a.index, dtype="object")
     permid = (a["permid"] if "permid" in a.columns else nothing).where(~index & pd.Series(cusips).isna().to_numpy())
-    trust = (a["trbc_industry"] if "trbc_industry" in a.columns else nothing).eq(f.INVESTMENT_TRUST_INDUSTRY)
+    trust = (a["trbc_industry"] if "trbc_industry" in a.columns else nothing).isin(f.FUND_INDUSTRIES)
     kind = np.where(index, "index", np.where(trust, "fund", "equity"))
     return pd.DataFrame(
         {
@@ -415,6 +567,24 @@ def daily_prices(raw: pd.DataFrame, start: str, end: str) -> pd.DataFrame:
     return bars[inside].reset_index(drop=True)
 
 
+#: How closely a refresh's close must equal the stored one (relative): LSEG's two answers agree to the paisa.
+CLOSE_AGREEMENT = 1e-4
+
+
+def closes_agree(fresh: pd.DataFrame, held: pd.DataFrame) -> set[str]:
+    """The RICs whose ``fresh`` closes equal the ``held`` ones on every day both have, sharing at least one day.
+
+    ``fresh`` and ``held``: ``[ric, trade_date, close]``. India's ``TR.PriceClose`` comes adjusted for every capital
+    change after its day (:mod:`.fields`, India): where it still equals the official closes already stored, no change
+    has come since, and its new days are unadjusted too. A RIC that differs anywhere, or shares no day, is not taken.
+    """
+    both = fresh.merge(held, on=["ric", "trade_date"], suffixes=("", "_held"))
+    if both.empty:
+        return set()
+    off = ((both["close"] / both["close_held"]) - 1.0).abs() > CLOSE_AGREEMENT
+    return {str(r) for r, bad in off.groupby(both["ric"]).any().items() if not bad}
+
+
 def _clean_bars(out: pd.DataFrame) -> pd.DataFrame:
     out = out.assign(trade_date=_dates(out["trade_date"]))
     for col in ("open", "high", "low", "close", "volume"):
@@ -459,6 +629,7 @@ def capital_changes(
     *,
     columns: Mapping[str, str] = f.CAPITAL_CHANGE_COLUMNS,
     days_after: int = 1,
+    confirm_share: float = 0.0,
 ) -> pd.DataFrame:
     """``[ric, action_type, ex_date, ratio, verified]``: splits (``verified``: the price confirms them), spin-offs.
 
@@ -466,45 +637,71 @@ def capital_changes(
     near 1 (a spin-off, a rights issue) is kept as ``spinoff`` - it must not rescale prices like a split.
     ``closes``: ``[ric, trade_date, close]`` unadjusted, around the events. ``columns`` names the date LSEG was asked
     (London's ex-date, :data:`~.fields.UK_CAPITAL_CHANGE_COLUMNS`); the price may confirm a split on that day or on
-    one of the ``days_after`` trading days after it.
+    one of the ``days_after`` trading days after it, moving by at least ``confirm_share`` of the split's ratio its
+    way (logs; :func:`_split_score`).
+
+    LSEG's answer has no column that tells a row it repeated from a second action of the same factor on the same day:
+    COEG's 1-for-5 consolidation of 2006-01-18 came three times, Tech Mahindra's face-value split and 1:1 bonus of
+    2015-03-19 as two factors of 0.5. A day's distinct factors are taken, unless their full product is a split the price
+    confirms much more closely (:data:`FULL_PRODUCT_MARGIN`).
     """
     out = _take(raw, columns, "capital changes")
     out = out.assign(ex_date=_dates(out["ex_date"]), factor=pd.to_numeric(out["factor"], errors="coerce"))
     out = out.dropna(subset=["ex_date", "factor"])
-    out = out[(out["factor"] > 0) & ((out["factor"] - 1).abs() > 1e-9)].drop_duplicates(["ric", "ex_date", "factor"])
+    out = out[(out["factor"] > 0) & ((out["factor"] - 1).abs() > 1e-9)]
+    full = out.groupby(["ric", "ex_date"])["factor"].prod()
     # capital changes on one day act together (Motorola, 2011-01-04: a 1-for-7 reverse split and a spin-off): their
     # factors multiply - keeping one of them would leave the price's jump unexplained
-    out = out.groupby(["ric", "ex_date"])["factor"].prod().reset_index()
-    is_split = (out["factor"] <= SPLIT_FACTOR_BAND[0]) | (out["factor"] >= 1 / SPLIT_FACTOR_BAND[1])
+    out = out.drop_duplicates(["ric", "ex_date", "factor"]).groupby(["ric", "ex_date"])["factor"].prod().reset_index()
+    out = out.assign(full=full.reindex(pd.MultiIndex.from_frame(out[["ric", "ex_date"]])).to_numpy())
     rows = []
     by_ric = {str(r): g.set_index("trade_date")["close"].sort_index() for r, g in closes.groupby("ric")}
-    for ric, ex_date, factor, split in zip(out["ric"], out["ex_date"], out["factor"], is_split, strict=True):
-        if not split:
+    for ric, ex_date, distinct, whole in zip(out["ric"], out["ex_date"], out["factor"], out["full"], strict=True):
+        px, date = by_ric.get(ric), pd.Timestamp(ex_date)
+        factor, (day, score) = float(distinct), _split_score(px, date, float(distinct), days_after, confirm_share)
+        if _is_split(whole) and not np.isclose(whole, distinct):
+            day_w, score_w = _split_score(px, date, float(whole), days_after, confirm_share)
+            if score_w <= SPLIT_TOLERANCE and score_w * FULL_PRODUCT_MARGIN < score:
+                factor, day, score = float(whole), day_w, score_w
+        if not _is_split(factor):
             rows.append((ric, "spinoff", ex_date, 1.0 / factor, True))
             continue
-        day, ok = _split_day(by_ric.get(ric), pd.Timestamp(ex_date), float(factor), days_after)
-        rows.append((ric, "split", day, 1.0 / factor, ok))
+        ok = score <= SPLIT_TOLERANCE
+        rows.append((ric, "split", day if ok else date, 1.0 / factor, ok))
     # boolean even when empty (a refresh's few days often hold no change): an empty object column used as a mask
     # selects columns, not rows
     return pd.DataFrame(rows, columns=["ric", "action_type", "ex_date", "ratio", "verified"]).astype({"verified": bool})
 
 
-def _split_day(
-    px: pd.Series | None, date: pd.Timestamp, factor: float, days_after: int = 1
-) -> tuple[pd.Timestamp, bool]:
-    """The vendor's date or one of the ``days_after`` trading days after it that the price moves by ``factor`` on.
+def _is_split(factor: float) -> bool:
+    return bool(factor <= SPLIT_FACTOR_BAND[0] or factor >= 1 / SPLIT_FACTOR_BAND[1])
 
-    Flagged when none does.
+
+def _split_score(
+    px: pd.Series | None, date: pd.Timestamp, factor: float, days_after: int = 1, confirm_share: float = 0.0
+) -> tuple[pd.Timestamp, float]:
+    """The day the price moves most nearly by ``factor`` on, and how far off it is (log; infinite: no day qualifies).
+
+    The days are the vendor's date and the ``days_after`` trading days after it; :data:`SPLIT_TOLERANCE` confirms.
+    A day qualifies only if the price moved at least ``confirm_share`` of the factor its way (logs): within a factor
+    of 2, a flat day confirms a 1:1 bonus as well as the day that halved the price (Tech Mahindra's 0.5 of 2015-03-23,
+    four days after its true day). 0: any move does (the US and London, whose stored splits were confirmed so).
     """
     if px is None or px.empty:
-        return date, False
+        return date, float("inf")
     moves = (px / px.shift(1)).dropna()
     candidates = [date, *px.index[px.index > date][:days_after]]
-    scores = {c: abs(float(np.log(moves[c] / factor))) for c in candidates if c in moves.index and moves[c] > 0}
+    scores = {
+        c: abs(float(np.log(moves[c] / factor)))
+        for c in candidates
+        if c in moves.index
+        and moves[c] > 0
+        and (confirm_share <= 0 or np.log(moves[c]) / np.log(factor) >= confirm_share)
+    }
     if not scores:
-        return date, False
+        return date, float("inf")
     best = min(scores, key=scores.__getitem__)
-    return (best, True) if scores[best] <= SPLIT_TOLERANCE else (date, False)
+    return best, scores[best]
 
 
 def confirm_by_share_count(
@@ -514,6 +711,7 @@ def confirm_by_share_count(
     *,
     days_after: int = 1,
     held: pd.DataFrame | None = None,
+    jump: float = JUMP,
 ) -> pd.DataFrame:
     """``changes`` (:func:`capital_changes`) with the splits the shares outstanding confirm where the price could not.
 
@@ -529,7 +727,8 @@ def confirm_by_share_count(
     A collapse or a bad price leaves the count as it was, so it stays unexplained. ``closes``: ``[ric, trade_date,
     close]`` unadjusted, the whole history; ``counts``: ``[ric, as_of_date, shares]`` outstanding; ``held``:
     ``[ric, ex_date, ratio]``, the splits and spin-offs already stored (under another of the line's codes, say) -
-    they explain their days too.
+    they explain their days too. ``jump`` replaces :data:`JUMP` where a common split moves the price less (India's 1:1
+    bonus issue halves it: a market with a daily price band can take a smaller jump without mistaking a crash for one).
     """
     if counts.empty or closes.empty:
         return changes
@@ -570,7 +769,7 @@ def confirm_by_share_count(
         moves = pd.Series(np.log(rel[rel > 0].to_numpy()), index=rel[rel > 0].index)
         days = [d for d in [day, *px.index[px.index > day][:days_after]] if d in moves.index]
         # its way: a 1-for-20 (ratio 0.05) raises the price
-        towards = [d for d in days if -moves[d] * np.sign(np.log(float(ratio))) >= JUMP]
+        towards = [d for d in days if -moves[d] * np.sign(np.log(float(ratio))) >= jump]
         if towards:
             out.loc[i, ["ex_date", "verified"]] = [max(towards, key=lambda d: abs(moves[d])), True]
 
@@ -592,7 +791,7 @@ def confirm_by_share_count(
         moves = (px / px.shift(1)).dropna()
         moves = moves[moves > 0]
         adjusted = moves * explained.get(ric, pd.Series(dtype=float)).reindex(moves.index).fillna(1.0)
-        for day in adjusted.index[np.abs(np.log(adjusted)) > JUMP]:
+        for day in adjusted.index[np.abs(np.log(adjusted)) > jump]:
             ratio = count_ratio(ric, pd.Timestamp(day))
             if not (np.isfinite(ratio) and ratio > 0) or abs(np.log(adjusted[day] * ratio)) > SHARE_COUNT_TOLERANCE:
                 continue
@@ -707,14 +906,18 @@ def annual_statement(raw: pd.DataFrame, field: str, announced: pd.DataFrame) -> 
     return _dated(long, announced)
 
 
-def half_year_statements(halves: pd.DataFrame, years: pd.DataFrame, *, unit: str) -> pd.DataFrame:
-    """London statements as facts, in :func:`statements`' columns: first halves and fiscal years, as first reported.
+def first_reported_statements(
+    periods: pd.DataFrame, years: pd.DataFrame, *, unit: str, months: int = 6
+) -> pd.DataFrame:
+    """Statements as first reported, as facts in :func:`statements`' columns: interim periods and fiscal years.
 
-    ``halves`` and ``years`` answer :data:`~.fields.UK_STATEMENT_FIELDS` half-yearly and yearly. A year is stored as
-    LSEG reports it (``FY``), not as its halves added up; a half ending on a fiscal year's end is that year's second
-    half and adds nothing; any other half is the year so far (``YTD``, six months), from which research builds the
-    trailing year. Balances are the figure on the day (``I``). Each is dated by its own row's announcement; amounts
-    are in ``unit`` (the ``Curn`` asked), share counts in shares; payments as the amount paid.
+    ``periods`` and ``years`` answer :data:`~.fields.UK_STATEMENT_FIELDS` by interim period (London: half-years,
+    ``months`` 6; India: quarters, 3) and yearly. A year is stored as LSEG reports it (``FY``), not as its periods added
+    up; a period ending on a fiscal year's end is that year's last and adds nothing (research derives India's fourth
+    quarter as the year less the other three, as it does the SEC's). Any other London half is the year so far (``YTD``,
+    six months), from which research builds the trailing year; an Indian quarter is the quarter's own amount (``Q``:
+    LSEG's quarters add up to the year). Balances are the figure on the day (``I``). Each is dated by its own row's
+    announcement; amounts are in ``unit`` (the ``Curn`` asked), share counts in shares; payments as the amount paid.
     """
     cols = ["ric", "item", "period_type", "period_start", "period_end", "value", "unit", "published_at"]
     columns = {
@@ -722,7 +925,7 @@ def half_year_statements(halves: pd.DataFrame, years: pd.DataFrame, *, unit: str
         **{col: item for col, item, _ in f.UK_STATEMENT_ITEMS.values()},
         "Original Announcement Date Time": "announced_at",
     }
-    frames = [_take(raw, columns, "statements").assign(yearly=y) for raw, y in ((years, True), (halves, False))]
+    frames = [_take(raw, columns, "statements").assign(yearly=y) for raw, y in ((years, True), (periods, False))]
     wide = pd.concat([w for w in frames if not w.empty] or frames[:1], ignore_index=True)
     if wide.empty:
         return pd.DataFrame(columns=cols)
@@ -732,18 +935,19 @@ def half_year_statements(halves: pd.DataFrame, years: pd.DataFrame, *, unit: str
         yearly=wide["yearly"].astype(bool),
     ).dropna(subset=["period_end"])
     year_ends = set(zip(wide.loc[wide["yearly"], "ric"], wide.loc[wide["yearly"], "period_end"], strict=True))
-    second_half = [
+    year_last = [
         not y and (r, e) in year_ends for r, e, y in zip(wide["ric"], wide["period_end"], wide["yearly"], strict=True)
     ]
-    wide = wide[~pd.Series(second_half, index=wide.index)]
+    wide = wide[~pd.Series(year_last, index=wide.index)]
     long = wide.melt(id_vars=["ric", "period_end", "announced_at", "yearly"], var_name="item", value_name="value")
     long["value"] = pd.to_numeric(long["value"], errors="coerce")
     long = long.dropna(subset=["value"]).drop_duplicates(["ric", "item", "yearly", "period_end"])
     flow = long["item"].map({item: kind for _, item, kind in f.UK_STATEMENT_ITEMS.values()}) == "flow"
-    long["period_type"] = np.where(flow, np.where(long["yearly"], "FY", "YTD"), "I")
+    interim = "Q" if months == 3 else "YTD"
+    long["period_type"] = np.where(flow, np.where(long["yearly"], "FY", interim), "I")
     year_start = long["period_end"] - pd.DateOffset(years=1) + pd.Timedelta(days=1)
-    half_start = long["period_end"] - pd.DateOffset(months=6) + pd.Timedelta(days=1)
-    long["period_start"] = year_start.where(long["yearly"], half_start).where(flow)
+    period_start = long["period_end"] - pd.DateOffset(months=months) + pd.Timedelta(days=1)
+    long["period_start"] = year_start.where(long["yearly"], period_start).where(flow)
     long = long.drop_duplicates(["ric", "item", "period_type", "period_end"])  # a balance on a year's end: once
     paid = long["item"].isin(f.PAID)
     long.loc[paid, "value"] = long.loc[paid, "value"].abs()

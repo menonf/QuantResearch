@@ -1,9 +1,10 @@
 """Our indices and universes: what they are called, what trading in them costs, and their benchmark.
 
 These are our own definitions, not any vendor's: the S&P 1500 universe is the S&P 500 + MidCap 400 + SmallCap 600,
-the FTSE All-Share the FTSE 100 + 250 + SmallCap, and a stock is charged the costs of the segment it belongs to.
-Vendors only supply the members (LSEG) and the levels. An index's level and a universe's benchmark are named by an
-identifier, so whichever vendor's listing carries that code is used.
+the FTSE All-Share the FTSE 100 + 250 + SmallCap, India's 500 our top 100 + next 150 + next 250, and a stock is charged
+the costs of the segment it belongs to. Vendors supply the members (LSEG) and the levels; India's members are derived
+by our own rule (:data:`IN_RULE`, stored under the repository), as LSEG has no Indian index membership. An index's
+level and a universe's benchmark are named by an identifier, so whichever vendor's listing carries that code is used.
 
     index_ids = write_reference(conn)        # idempotent; returns {index code: index_id}
 """
@@ -17,6 +18,7 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Connection
 
 from equity_research.data import schema
+from equity_research.ingest.membership import RankRule
 from research_core.data.db.upsert import upsert
 from research_core.data.identity import anchor_map
 
@@ -90,6 +92,25 @@ FTSESC_LEVEL = (("RIC", ".FTSC"),)
 FTSEAS_BENCHMARK = (("RIC", ".FTASXGBPT"),)
 UK = {"provider": "FTSE Russell", "currency": "GBP", "country": "GB"}
 
+#: India: our own size segments of the National Stock Exchange (SEBI's large / mid / small classes: ranks 1-100,
+#: 101-250, 251-500), derived monthly by :data:`IN_RULE`. A trade costs more than in London - the securities transaction
+#: tax alone is 0.1 % on each side, beside brokerage, exchange fees and a wider spread - and shorting is barely possible
+#: (no working stock lending): the borrow cost is set high so research stays long-only. Stamp duty on purchases is
+#: charged apart (``data.universe``). Nifty's own indices measure the segments: its Midcap 150 starts only in 2019.
+IN_LARGE = Component("IN100", "large", 20.0, 1000.0, 0)
+IN_MID = Component("INMID150", "mid", 35.0, 1500.0, 1)
+IN_SMALL = Component("INSMALL250", "small", 70.0, 2000.0, 2)
+IN100_LEVEL = (("RIC", ".NIFTY100"),)
+INMID150_LEVEL = (("RIC", ".NIMI150"),)
+INSMALL250_LEVEL = (("RIC", ".NISM250"),)
+#: Nifty 500 with dividends (from 1995); the price level beside it for comparisons.
+IN500_BENCHMARK = (("RIC", ".NIF500TRI"), ("RIC", ".NIFTY500"))
+INDIA = {"provider": "QuantResearch rule", "currency": "INR", "country": "IN"}
+#: The rule India's indices are derived by (``ingest.membership.rank_segments``); ``RULE_VERSION`` names it in the raw
+#: zone's landed memberships - change it with the rule.
+IN_RULE = RankRule((("IN100", 100), ("INMID150", 150), ("INSMALL250", 250)))
+RULE_VERSION = "india-size-v1"
+
 INDEXES: tuple[IndexSpec, ...] = (
     IndexSpec("SP500", "S&P 500", SP500_LEVEL),
     IndexSpec("SP400", "S&P MidCap 400", SP400_LEVEL),
@@ -97,6 +118,9 @@ INDEXES: tuple[IndexSpec, ...] = (
     IndexSpec("FTSE100", "FTSE 100", FTSE100_LEVEL, **UK),
     IndexSpec("FTSE250", "FTSE 250", FTSE250_LEVEL, **UK),
     IndexSpec("FTSESC", "FTSE SmallCap", FTSESC_LEVEL, **UK),
+    IndexSpec("IN100", "India 100 (QuantResearch)", IN100_LEVEL, **INDIA),
+    IndexSpec("INMID150", "India Midcap 150 (QuantResearch)", INMID150_LEVEL, **INDIA),
+    IndexSpec("INSMALL250", "India Smallcap 250 (QuantResearch)", INSMALL250_LEVEL, **INDIA),
 )
 UNIVERSES: tuple[UniverseSpec, ...] = (
     UniverseSpec("SP500", "S&P 500", SP500_LEVEL, (LARGE,)),
@@ -107,6 +131,10 @@ UNIVERSES: tuple[UniverseSpec, ...] = (
     UniverseSpec("FTSE250", "FTSE 250", FTSE250_LEVEL, (UK_MID,), country="GB"),
     UniverseSpec("FTSESC", "FTSE SmallCap", FTSESC_LEVEL, (UK_SMALL,), country="GB"),
     UniverseSpec("FTSEAS", "FTSE All-Share", FTSEAS_BENCHMARK, (UK_LARGE, UK_MID, UK_SMALL), country="GB"),
+    UniverseSpec("IN100", "India 100", IN100_LEVEL, (IN_LARGE,), country="IN"),
+    UniverseSpec("INMID", "India Midcap 150", INMID150_LEVEL, (IN_MID,), country="IN"),
+    UniverseSpec("INSMALL", "India Smallcap 250", INSMALL250_LEVEL, (IN_SMALL,), country="IN"),
+    UniverseSpec("IN500", "India 500", IN500_BENCHMARK, (IN_LARGE, IN_MID, IN_SMALL), country="IN"),
 )
 
 

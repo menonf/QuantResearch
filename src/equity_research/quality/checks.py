@@ -8,7 +8,11 @@ A check measures one number with SQL and compares it with a warning and a failur
 
 from __future__ import annotations
 
+from equity_research.ingest.reference import IN_RULE
 from research_core.data.quality import Check
+
+#: India's exchanges, as an SQL list
+IN_EXCHANGES = "'XNSE', 'XBOM'"
 
 #: A trading day is one on which at least half the index members have a price: a vendor's index levels on an
 #: exchange holiday (Refinitiv prints some) must not count every stock as missing that day.
@@ -155,6 +159,68 @@ stale AS (
 )
 """
 
+#: India's shares trade within daily price bands (2 % to 20 %; shares with derivatives have none, but seldom move
+#: further): a day an Indian share moved by more than a quarter either way, that no split or spin-off explains, is a
+#: missed bonus issue far more often than a real move. A 1:1 bonus halves the price - within the 2.5x of the jumps
+#: above, and a 1:2 bonus (x0.67) within the halvings too.
+_IN_MOVES = f"""
+WITH p AS (
+    SELECT b.listing_id, b.vendor_id, b.trade_date, b.[close],
+           LAG(b.[close]) OVER (PARTITION BY b.listing_id, b.vendor_id ORDER BY b.trade_date) AS prev_close
+    FROM equity.price_bar b
+    JOIN core.listing l ON l.listing_id = b.listing_id AND l.instrument_type = 'equity'
+     AND l.exchange_mic IN ({IN_EXCHANGES})
+),
+r AS (
+    SELECT listing_id, vendor_id, ex_date, EXP(SUM(LOG(ratio))) AS ratio FROM equity.corporate_action
+    WHERE action_type IN ('split', 'spinoff') AND ratio > 0 GROUP BY listing_id, vendor_id, ex_date
+),
+m AS (
+    SELECT p.listing_id, p.vendor_id, p.trade_date, p.prev_close, p.[close], r.ratio,
+           p.[close] * COALESCE(r.ratio, 1.0) / p.prev_close AS move
+    FROM p LEFT JOIN r ON r.listing_id = p.listing_id AND r.vendor_id = p.vendor_id AND r.ex_date = p.trade_date
+    WHERE p.prev_close > 0 AND p.[close] > 0
+),
+moves AS (SELECT * FROM m WHERE move > 1.25 OR move < 0.75)
+"""
+#: India's derived indices hold their sizes (``reference.IN_RULE``: 100 / 150 / 250) on the first of every month from
+#: 2002 (LSEG's NSE history begins in 2000, and the rule needs half a year of prices), or from their first month if
+#: later (a trial's): a month a segment is more than
+#: 2 % off means prices or counts are missing for shares the rule would have taken (``assign_segments`` fills each
+#: segment to its size wherever enough shares are eligible).
+_IN_SIZES = (
+    """
+WITH sizes(code, size) AS (SELECT * FROM (VALUES """
+    + ", ".join(f"('{code}', {size})" for code, size in IN_RULE.segments)
+    + """) v(code, size)),
+spells AS (
+    SELECT s.code, s.size, m.listing_id, m.start_date, m.end_date FROM equity.index_membership m
+    JOIN equity.index_definition x ON x.index_id = m.index_id JOIN sizes s ON s.code = x.code
+),
+n AS (SELECT a.v + 10 * b.v + 100 * c.v AS i FROM (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) a(v)
+      CROSS JOIN (VALUES (0),(1),(2),(3),(4),(5),(6),(7),(8),(9)) b(v) CROSS JOIN (VALUES (0),(1),(2),(3),(4)) c(v)),
+first_month AS (
+    SELECT CASE WHEN MIN(start_date) > '2002-01-01' THEN DATEFROMPARTS(YEAR(MIN(start_date)), MONTH(MIN(start_date)), 1)
+                ELSE CAST('2002-01-01' AS DATE) END AS d FROM spells
+),
+newest AS (  -- the latest spells are open: the months run to India's newest price
+    SELECT MAX(b.trade_date) AS d FROM equity.price_bar b JOIN core.listing l ON l.listing_id = b.listing_id
+    WHERE l.instrument_type = 'equity' AND l.exchange_mic IN ("""
+    + IN_EXCHANGES
+    + """)
+),
+months AS (
+    SELECT DATEADD(month, n.i, f.d) AS d FROM n CROSS JOIN first_month f CROSS JOIN newest w
+    WHERE DATEADD(month, n.i, f.d) <= w.d
+),
+counted AS (
+    SELECT s.code, s.size, m.d, (SELECT COUNT(*) FROM spells p WHERE p.code = s.code AND p.start_date <= m.d
+                                 AND (p.end_date IS NULL OR p.end_date > m.d)) AS members
+    FROM sizes s CROSS JOIN months m
+),
+missized AS (SELECT * FROM counted WHERE ABS(members - size) > 0.02 * size)
+"""
+)
 
 #: The canonical tables whose every row names the raw batch it came from.
 PROVENANCED = (
@@ -336,6 +402,26 @@ CORE_CHECKS: tuple[Check, ...] = (
         fail=0.10,
         higher_is_better=False,
         describe="landed 10-K documents with no text measures (a load stopped between landing and measuring)",
+    ),
+    Check(
+        "in_unexplained_moves",
+        _IN_MOVES + "SELECT CAST(COUNT(*) AS FLOAT) FROM moves",
+        warn=0,
+        fail=1e9,  # some are real (a fraud's collapse, a share with derivatives): each is looked at, none stops a load
+        higher_is_better=False,
+        describe="days an Indian share moved more than 25 % that no split or spin-off explains (a missed bonus)",
+        examples=_IN_MOVES
+        + "SELECT TOP 50 v.*, l.name FROM moves v JOIN core.listing l ON l.listing_id = v.listing_id "
+        "ORDER BY ABS(LOG(v.move)) DESC",
+    ),
+    Check(
+        "in_universe_size",
+        _IN_SIZES + "SELECT CAST(COUNT(*) AS FLOAT) FROM missized",
+        warn=0,
+        fail=1e9,  # one gate stops every market's refresh: India's shortfall is looked at, it stops none of them
+        higher_is_better=False,
+        describe="months from 2002 (or India's first) an Indian index (100 / 150 / 250) was more than 2 % off its size",
+        examples=_IN_SIZES + "SELECT TOP 50 * FROM missized ORDER BY d DESC",
     ),
 )
 

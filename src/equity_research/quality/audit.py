@@ -24,11 +24,16 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from equity_research.data.schema import REVISION_LIVE_DAYS
+from equity_research.ingest.reference import IN_RULE, INDEXES
 from equity_research.preferences import vendor_preferences
-from equity_research.quality.checks import _MEMBER_DAYS_CTE, PROVENANCED
+from equity_research.quality.checks import _MEMBER_DAYS_CTE, IN_EXCHANGES, PROVENANCED
 from research_core.data.db.schema import VENDORS
 from research_core.data.raw_store import sha256_file
 from research_core.settings import get_settings
+
+#: the currencies of the indices' accounts, as an SQL list; an index level of India's
+_IN_LEVEL = "({0}.instrument_type = 'index' AND {0}.currency = 'INR')"
+_INDEX_CURRENCIES = ", ".join(f"'{c}'" for c in sorted({i.currency for i in INDEXES}))
 
 #: years whose member-days must be this fully priced (an index member without a price drops out of a backtest)
 YEAR_COVERAGE = 0.995
@@ -166,6 +171,28 @@ def _identity(a: _Audit) -> None:
         "SELECT COUNT(*) FROM (SELECT value FROM core.identifier WHERE id_type = 'ISIN' AND entity_type = 'listing' "
         "AND valid_to IS NULL GROUP BY value HAVING COUNT(DISTINCT entity_id) > 1) x",
     )
+    a.none(
+        "identity",
+        # India's share lines are joined by their ISINs' history (a face-value split changes the ISIN, and with it often
+        # the RIC); a line whose prices end within a week of another of the company's starting, at about its price, is
+        # one line that history missed: research would see a leaver and a newcomer
+        "no Indian share line broken in two (prices that end where another of the company's begin, at about its price)",
+        f"""WITH life AS (SELECT p.listing_id, MIN(p.trade_date) AS first_day, MAX(p.trade_date) AS last_day
+                          FROM equity.price_bar p JOIN core.listing l ON l.listing_id = p.listing_id
+                          WHERE l.instrument_type = 'equity' AND l.exchange_mic IN ({IN_EXCHANGES})
+                          GROUP BY p.listing_id),
+                pairs AS (SELECT a.listing_id AS old_id, a.last_day, b.listing_id AS new_id, b.first_day
+                          FROM life a JOIN core.listing la ON la.listing_id = a.listing_id
+                          JOIN core.listing lb ON lb.issuer_id = la.issuer_id AND lb.listing_id <> la.listing_id
+                          JOIN life b ON b.listing_id = lb.listing_id
+                          WHERE b.first_day > a.last_day AND b.first_day <= DATEADD(day, 7, a.last_day))
+            SELECT COUNT(*) FROM pairs x
+            CROSS APPLY (SELECT TOP 1 [close] AS c FROM equity.price_bar
+                         WHERE listing_id = x.old_id AND trade_date = x.last_day) o
+            CROSS APPLY (SELECT TOP 1 [close] AS c FROM equity.price_bar
+                         WHERE listing_id = x.new_id AND trade_date = x.first_day) n
+            WHERE o.c > 0 AND n.c > 0 AND ABS(LOG(n.c / o.c)) < LOG(1.25)""",
+    )
     codes = {c.alpha_2 for c in pycountry.countries}
 
     def homes() -> tuple[object, bool, str]:
@@ -217,8 +244,8 @@ def _membership(a: _Audit) -> None:
         "SELECT COUNT(*) FROM equity.index_definition WHERE level_listing_id IS NULL "
         "AND index_id IN (SELECT index_id FROM equity.index_membership)",
     )
-    # the FTSE SmallCap has no fixed size (everything below the 350 big enough to qualify)
-    expected = {"SP500": 500, "SP400": 400, "SP600": 600, "FTSE100": 100, "FTSE250": 250}
+    # the FTSE SmallCap has no fixed size (everything below the 350 big enough to qualify); India's by our own rule
+    expected = {"SP500": 500, "SP400": 400, "SP600": 600, "FTSE100": 100, "FTSE250": 250, **dict(IN_RULE.segments)}
 
     def sizes() -> tuple[object, bool, str]:
         rows = a.q(
@@ -236,7 +263,10 @@ def _membership(a: _Audit) -> None:
         return len(off), not off, "; ".join(off[:6])
 
     a.rule(
-        "members", "index sizes within 3% of 500 / 400 / 600, 100 / 250 (each other 30 June the history covers)", sizes
+        "members",
+        "index sizes within 3% of 500 / 400 / 600, 100 / 250, India's 100 / 150 / 250 (each other 30 June the history "
+        "covers)",
+        sizes,
     )
 
 
@@ -248,8 +278,17 @@ def _prices(a: _Audit) -> None:
     )
     a.none(
         "prices",
-        "no bars on a weekend",
-        "SELECT COUNT(*) FROM equity.price_bar WHERE DATEPART(weekday, trade_date) IN (1, 7)",
+        # India's exchanges open on a weekend for Budget day (Saturday 2015-02-28) and Diwali's Muhurat session
+        # (Sunday 2016-10-30): its shares and index levels all trade, so a weekend bar of India's stands where shares
+        # and levels of India's have bars that day too
+        "no bars on a weekend (India's: only in a session its shares and index levels traded)",
+        "SELECT COUNT(*) FROM equity.price_bar p JOIN core.listing l ON l.listing_id = p.listing_id "
+        "WHERE DATEPART(weekday, p.trade_date) IN (1, 7) AND NOT ("
+        f"(l.exchange_mic IN ({IN_EXCHANGES}) OR {_IN_LEVEL.format('l')}) "
+        "AND EXISTS (SELECT 1 FROM equity.price_bar q JOIN core.listing m ON m.listing_id = q.listing_id "
+        f"WHERE q.trade_date = p.trade_date AND {_IN_LEVEL.format('m')}) "
+        "AND EXISTS (SELECT 1 FROM equity.price_bar q JOIN core.listing m ON m.listing_id = q.listing_id "
+        f"WHERE q.trade_date = p.trade_date AND m.exchange_mic IN ({IN_EXCHANGES})))",
     )
     a.none(
         "prices",
@@ -298,8 +337,9 @@ def _accounts(a: _Audit) -> None:
     )
     a.none(
         "accounts",
-        "units are dollars, pounds or shares",
-        "SELECT COUNT(*) FROM equity.financial_fact WHERE unit NOT IN ('USD', 'GBP', 'shares')",
+        # research reads a universe's accounts in its indices' currency (``universe.py``): dollars, pounds, rupees
+        "units are shares or the currency of an index's accounts",
+        f"SELECT COUNT(*) FROM equity.financial_fact WHERE unit NOT IN ('shares', {_INDEX_CURRENCIES})",
     )
     a.none(
         "accounts",
@@ -414,6 +454,37 @@ def _fitness(a: _Audit) -> None:
         "fitness",
         "members at each year end with a share count known then (market value, index weights)",
         lambda: year_ends("shares"),
+    )
+
+    def india_floats() -> tuple[object, bool, str]:
+        """Once India's members first have a free float at a year end (IN_RULE.float_coverage), they keep one."""
+        rows = a.q(
+            f"""WITH first_year AS (SELECT YEAR(MIN(m.start_date)) AS y FROM equity.index_membership m
+                                    JOIN equity.index_definition x ON x.index_id = m.index_id AND x.country = 'IN'),
+                years AS (SELECT TOP (80) f.y + ROW_NUMBER() OVER (ORDER BY (SELECT NULL)) - 1 AS y
+                          FROM sys.all_objects CROSS JOIN first_year f WHERE f.y IS NOT NULL),
+                d AS (SELECT DATEFROMPARTS(y, 12, 31) AS day FROM years WHERE y < YEAR(GETDATE()))
+                SELECT y, COUNT(*), SUM(has) FROM (
+                    SELECT YEAR(d.day) AS y, CASE WHEN EXISTS (SELECT 1 FROM equity.share_count s
+                        WHERE s.listing_id = m.listing_id AND s.kind = 'float' AND s.as_of_date < d.day
+                          AND s.as_of_date >= DATEADD(day, -{SHARES_AGE_DAYS}, d.day)) THEN 1 ELSE 0 END AS has
+                    FROM d JOIN equity.index_membership m ON m.start_date <= d.day
+                        AND (m.end_date IS NULL OR m.end_date > d.day)
+                    JOIN equity.index_definition x ON x.index_id = m.index_id AND x.country = 'IN'
+                ) t GROUP BY y ORDER BY y"""
+        )
+        cover = {int(y): k / n for y, n, k in rows if n}
+        began = min((y for y, c in cover.items() if c >= IN_RULE.float_coverage), default=None)
+        low = {y: round(c, 3) for y, c in cover.items() if began is not None and y > began}
+        low = {y: c for y, c in low.items() if c < IN_RULE.float_coverage}
+        value = low or (f"from {began}" if began else "no year")
+        return value, not low, "per year end: " + ", ".join(f"{y} {c:.0%}" for y, c in cover.items())
+
+    a.rule(
+        "fitness",
+        f"India's members with a free float known at each year end: once {IN_RULE.float_coverage:.0%}, never less "
+        "(the rule ranks by float value)",
+        india_floats,
     )
 
     def benchmarks() -> tuple[object, bool, str]:

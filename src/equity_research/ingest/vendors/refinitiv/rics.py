@@ -11,7 +11,9 @@ from __future__ import annotations
 import pandas as pd
 
 #: Exchange suffix -> ISO 10383 market code. ``L`` is the London Stock Exchange (``VOD.L``): its tickers are not the
-#: US ones (``AAL.L`` is Anglo American), so a listing's market decides which vendors' tickers can name it.
+#: US ones (``AAL.L`` is Anglo American), so a listing's market decides which vendors' tickers can name it. ``NS`` is
+#: India's National Stock Exchange (``RELI.NS``), ``BO`` the Bombay Stock Exchange - named so that no Indian RIC is
+#: ever taken for a US one (a listing without a market belongs to the US load).
 EXCHANGE_MIC = {
     "N": "XNYS",
     "OQ": "XNAS",
@@ -21,7 +23,12 @@ EXCHANGE_MIC = {
     "K": "BATS",
     "Z": "BATS",
     "L": "XLON",
+    "NS": "XNSE",
+    "BO": "XBOM",
 }
+#: Markets whose RICs do not spell their tickers (``SJP.L`` is STJ, ``RELI.NS`` is RELIANCE): the ticker is LSEG's
+#: ``TR.ExchangeTicker``, and a RIC's lower-case letter names no share class.
+OWN_TICKER_MICS = frozenset({"XLON", "XNSE", "XBOM"})
 #: Futures / volatility codes the S&P constituent feed has returned as members (``ES`` is also Eversource ``ES.N``).
 NON_EQUITY_TICKERS = frozenset({"ES", "NQ", "VIX", "YM", "RTY"})
 
@@ -73,7 +80,7 @@ def ticker(ric: str) -> str:
 def share_class(ric: str) -> str | None:
     """``BRKb.N`` -> ``B``; None when the RIC names no class (a London RIC's lower-case letter is none: ``VNHq.L``)."""
     root = _root(ric)
-    if exchange_mic(ric) == "XLON":
+    if exchange_mic(ric) in OWN_TICKER_MICS:
         return None
     return root[-1].upper() if len(root) > 1 and root[-1].islower() else None
 

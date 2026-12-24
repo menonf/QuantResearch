@@ -22,18 +22,22 @@ class VendorPreferences:
 
     prices: tuple[str, ...] = ("refinitiv",)
     benchmarks: tuple[str, ...] = ("yahoo", "refinitiv")
-    members: tuple[str, ...] = ("refinitiv",)
+    #: index members: LSEG's, then the repository's - the indices our own rule derives (India's), which no vendor has
+    members: tuple[str, ...] = ("refinitiv", "repository")
     #: each company's accounts from the first that has them; a later one only for periods before the first's start
     #: (the SEC's machine-readable accounts begin in 2009-2011; LSEG's reach back to 2000)
     fundamentals: tuple[str, ...] = ("sec", "refinitiv")
     classification: tuple[str, ...] = ("refinitiv", "financedatabase")
     #: the loads a build or refresh runs, in this order (the first creates the listings the others attach to; London's
-    #: after New York's, each market's estimates after its listings)
+    #: and India's after New York's, each market's estimates after its listings). India joined the refresh on
+    #: 2026-12-23, once its full build had passed the gates and the audit.
     sources: tuple[str, ...] = (
         "refinitiv",
         "estimates",
         "refinitiv_uk",
         "estimates_uk",
+        "refinitiv_in",
+        "estimates_in",
         "yahoo",
         "financedatabase",
         "sec",

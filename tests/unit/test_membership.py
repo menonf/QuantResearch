@@ -1,6 +1,16 @@
+import numpy as np
 import pandas as pd
 
-from equity_research.ingest.membership import clip_to_first_trade, close_at_delisting, coalesce, disjoint
+from equity_research.ingest.membership import (
+    RankRule,
+    assign_segments,
+    clip_to_first_trade,
+    close_at_delisting,
+    coalesce,
+    disjoint,
+    rank_segments,
+    segment_spells,
+)
 
 
 def missing(value: object) -> bool:
@@ -169,3 +179,88 @@ def test_a_spell_starting_after_the_last_trade_is_not_closed_before_it_starts() 
     spells = _spells((1, "2024-12-02", None))
     out, closed = close_at_delisting(spells, pd.Series({1: pd.Timestamp("2024-11-21")}))
     assert missing(out["end_date"].iloc[0]) and closed == 0
+
+
+# ---------------------------------------------------------------- indices derived by a rule (India)
+
+
+def test_a_segment_keeps_its_members_within_the_buffer_and_fills_by_rank() -> None:
+    segments = [("BIG", 2), ("MID", 2)]
+    rank = pd.Series({1: 1, 2: 2, 3: 3, 4: 4, 5: 5})
+    first = assign_segments(rank, {}, segments, 0.5)
+    assert first == {1: "BIG", 2: "BIG", 3: "MID", 4: "MID"}
+    # 2 falls to rank 3 - inside BIG's buffer (2 x 1.5): it stays, and 3, now second, waits
+    moved = assign_segments(pd.Series({1: 1, 3: 2, 2: 3, 4: 4, 5: 5}), first, segments, 0.5)
+    assert moved[2] == "BIG" and moved[3] == "MID"
+    # 2 falls to rank 5 - beyond BIG's reach (3): 3 takes its place; MID keeps 4 and fills by rank (5 before 2)
+    fell = assign_segments(pd.Series({1: 1, 3: 2, 4: 3, 5: 4, 2: 5}), first, segments, 0.5)
+    assert fell == {1: "BIG", 3: "BIG", 4: "MID", 5: "MID"}
+
+
+def _market(days: pd.DatetimeIndex, sizes: dict[int, float]) -> tuple[pd.DataFrame, pd.DataFrame]:
+    close = pd.DataFrame({lid: 10.0 for lid in sizes}, index=days)
+    volume = pd.DataFrame({lid: 1000.0 for lid in sizes}, index=days)
+    return close, volume
+
+
+def test_the_rule_ranks_eligible_shares_by_free_float_value_each_month() -> None:
+    days = pd.bdate_range("2015-01-01", "2015-12-31")
+    sizes = {1: 300.0, 2: 200.0, 3: 100.0, 4: 50.0}
+    close, volume = _market(days, sizes)
+    close.loc[days[-60:], 4] = np.nan  # stopped trading in October: not eligible once a tenth of its days are missing
+    month_ends = list(pd.Series(days, index=days).groupby(days.to_period("M")).max())
+    own = pd.DataFrame({lid: s for lid, s in sizes.items()}, index=pd.DatetimeIndex(month_ends))
+    floated = own * 0.5
+    floated[1] = 40.0  # most of company 1 is held by its promoters: by free float it is the smallest of the three
+    rule = RankRule((("BIG", 1), ("SMALL", 2)), history_days=63)
+    out = rank_segments(close, volume, own, floated, month_ends=month_ends, rule=rule)
+    assert out["date"].min() == month_ends[2]  # the first month end with 63 days of history
+    june = out[out["date"] == month_ends[5]].set_index("listing_id")
+    assert june.loc[2, "index"] == "BIG" and june.loc[1, "rank"] == 3 and (june["basis"] == "float").all()
+    december = out[out["date"] == month_ends[-1]]
+    assert 4 not in set(december["listing_id"])
+
+
+def test_a_month_without_enough_free_floats_ranks_everyone_by_full_value() -> None:
+    days = pd.bdate_range("2015-01-01", "2015-06-30")
+    sizes = {1: 300.0, 2: 200.0, 3: 100.0}
+    close, volume = _market(days, sizes)
+    month_ends = list(pd.Series(days, index=days).groupby(days.to_period("M")).max())
+    own = pd.DataFrame(sizes, index=pd.DatetimeIndex(month_ends))
+    floated = own.assign(**{"1": np.nan}).drop(columns="1") * 0.5
+    floated[1] = np.nan  # two thirds known: under the 90 % the rule asks for
+    rule = RankRule((("ALL", 3),), history_days=63)
+    out = rank_segments(close, volume, own, floated, month_ends=month_ends, rule=rule)
+    assert (out["basis"] == "full").all() and set(out["listing_id"]) == {1, 2, 3}
+
+
+def test_the_index_starts_the_first_month_its_share_counts_are_known() -> None:
+    days = pd.bdate_range("2015-01-01", "2015-08-31")
+    sizes = {1: 300.0, 2: 200.0, 3: 100.0}
+    close, volume = _market(days, sizes)
+    month_ends = list(pd.Series(days, index=days).groupby(days.to_period("M")).max())
+    own = pd.DataFrame(sizes, index=pd.DatetimeIndex(month_ends))
+    own.loc[month_ends[:4], [2, 3]] = np.nan  # a build's first counts are dated its first month end, used the day after
+    own.loc[month_ends[6], [2, 3]] = np.nan  # a later gap does not stop an index that has started
+    rule = RankRule((("ALL", 3),), history_days=63)
+    out = rank_segments(close, volume, own, own, month_ends=month_ends, rule=rule)
+    assert out["date"].min() == month_ends[4]  # March has the history, but counts for a third of the eligible
+    assert set(out.loc[out["date"] == month_ends[6], "listing_id"]) == {1}
+
+
+def test_months_in_one_index_become_one_spell_ended_by_the_last_trade() -> None:
+    ends = [pd.Timestamp(d) for d in ("2015-01-30", "2015-02-27", "2015-03-31", "2015-04-30")]
+    assigned = pd.DataFrame(
+        {
+            "date": [ends[0], ends[1], ends[2], ends[3], ends[0], ends[1], ends[3]],
+            "listing_id": [1, 1, 1, 1, 2, 2, 2],
+            "index": ["BIG", "BIG", "MID", "MID", "MID", "MID", "MID"],
+        }
+    )
+    spells = segment_spells(assigned, ends, pd.Series({2: pd.Timestamp("2015-05-12")}))
+    one = spells[spells["listing_id"] == 1].set_index("index")
+    assert one.loc["BIG", "start_date"] == pd.Timestamp("2015-01-31")  # the day after the month end
+    assert one.loc["BIG", "end_date"] == pd.Timestamp("2015-04-01") and missing(one.loc["MID", "end_date"])
+    two = spells[spells["listing_id"] == 2].sort_values("start_date")
+    assert two["end_date"].iloc[0] == pd.Timestamp("2015-04-01")  # out at the March rebalance: a gap, a new spell
+    assert two["end_date"].iloc[1] == pd.Timestamp("2015-05-13")  # the day after its last trade

@@ -8,6 +8,7 @@ import pytest
 from bond_files import BOND, SECOND, write_file
 from fixed_income_research.analytics import replication as rp
 from fixed_income_research.ingest import fred, ice
+from fixed_income_research.pipelines import load_ice
 
 
 def test_the_file_name_gives_the_index_and_the_month_end() -> None:
@@ -17,6 +18,26 @@ def test_the_file_name_gives_the_index_and_the_month_end() -> None:
         ice.parse_name("H0A0-01302019.xlsx")
     with pytest.raises(ice.LayoutError, match="expected"):
         ice.parse_name("notes.xlsx")
+
+
+def test_a_weekend_month_end_may_be_dated_the_friday_before(tmp_path: Path) -> None:
+    # 31 October 2026 is a Saturday, 31 May 2026 a Sunday: their Fridays stand for them
+    assert ice.parse_name("H0A0-10302026.xlsx") == ("H0A0", dt.date(2026, 10, 31))
+    assert ice.parse_name("H0A0-05292026.xlsx") == ("H0A0", dt.date(2026, 5, 31))
+    assert ice.month_end(dt.date(2024, 2, 29)) == dt.date(2024, 2, 29)
+    for inside in ("H0A0-10292026.xlsx", "H0A0-04242026.xlsx"):  # a Thursday; a Friday before a Thursday month end
+        with pytest.raises(ice.LayoutError, match="not a month end"):
+            ice.parse_name(inside)
+    # the title states the date as named
+    friday = write_file(tmp_path / "H0A0-10302026.xlsx", [BOND], "H0A0 for 10/30/2026  ( November Universe )")
+    assert list(ice.read_constituents(friday)["ISIN number"]) == ["US013822AC54"]
+    # once the month end has a file of its own, the Friday's is refused rather than loaded over it
+    files, refused = load_ice.constituent_files(tmp_path)
+    assert [(code, as_of) for code, as_of, _ in files] == [("H0A0", dt.date(2026, 10, 31))]
+    write_file(tmp_path / "H0A0-10312026.xlsx", [BOND])
+    files, refused = load_ice.constituent_files(tmp_path)
+    assert [path.name for _, _, path in files] == ["H0A0-10312026.xlsx"]
+    assert refused == {"H0A0-10302026.xlsx": "2026-10-31 has a file of its own"}
 
 
 def test_a_cusip_gets_its_check_digit() -> None:
@@ -36,6 +57,13 @@ def test_a_file_reads_the_same_with_or_without_its_title(tmp_path: Path) -> None
     wrong = write_file(tmp_path / "H0A0-02282019.xlsx", [BOND], "H0A0 for 01/31/2019  ( February Universe )")
     with pytest.raises(ice.LayoutError, match="its title says"):
         ice.read_constituents(wrong)
+    # the raw zone's copy carries its checksum before the name: it reads under the name it was downloaded as
+    landed = write_file(
+        tmp_path / "701b584b3337d975-H0A0-01312019.xlsx", [BOND], "H0A0 for 01/31/2019  ( Feb Universe )"
+    )
+    assert list(ice.read_constituents(landed, "H0A0-01312019.xlsx")["ISIN number"]) == ["US013822AC54"]
+    with pytest.raises(ice.LayoutError, match="its title says"):
+        ice.read_constituents(landed, "H0A0-02282019.xlsx")
     short = tmp_path / "H0A0-03312019.xlsx"
     pd.DataFrame([["Cusip", "ISIN number"], ["013822AC", "US013822AC54"]]).to_excel(short, header=False, index=False)
     with pytest.raises(ice.LayoutError, match="columns missing"):
@@ -48,7 +76,10 @@ def test_an_issuer_is_the_ticker_and_takes_the_industry_of_its_largest_weight(tm
     assert list(month.bonds["cusip"]) == ["013822AC5", "013822AA9"]
     assert month.bonds.loc[0, "maturity_date"] == dt.date(2028, 5, 15)
     assert month.bonds[["weight_pct", "total_return_mtd_pct", "oas_bp"]].iloc[0].tolist() == [60.0, 6.226, 312.0]
-    assert "sub_industry" not in month.bonds.columns  # the industry levels are the issuer's
+    # each bond keeps the industry ICE gave it; the country is the issuer's alone
+    assert list(month.bonds["sub_industry"]) == ["Metals/Mining Excluding Steel", "Steel Producers/Products"]
+    assert list(month.bonds["sector"]) == ["Corporate", "Corporate"]
+    assert "country" not in month.bonds.columns
     issuer = month.issuers.set_index("ticker").loc["AA"]
     assert (issuer["name"], issuer["sub_industry"], issuer["country"]) == (
         "Alcoa Nederland Holding B.V.",

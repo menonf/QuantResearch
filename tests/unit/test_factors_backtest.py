@@ -190,6 +190,20 @@ def test_deciles_show_where_a_score_earns() -> None:
     assert excess[-1] > 0 > excess[0]
 
 
+def test_a_return_beyond_minus_100_percent_counts_as_a_total_loss_in_its_decile() -> None:
+    months = pd.date_range("2008-07-31", periods=4, freq="ME")
+    names = list(range(1, 21))
+    returns = pd.DataFrame(0.01, index=months, columns=names)
+    returns.loc[months[2], 20] = -1.008  # an excess return in the month of a default, while Treasuries rose
+    score = pd.DataFrame({i: [float(i)] * len(months) for i in names}, index=months)
+    members = pd.DataFrame(True, index=months, columns=names)
+    best = decile_returns(score, returns, members).loc[10, "excess"]
+    # the best tenth (names 19 and 20) lost half its value in the month of the default: its excess is that month's
+    # -49.5 % less the average's -4.05 %, over the three months
+    per_year = 4 / ((months[-1] - months[0]).days / 365.25)
+    assert best == pytest.approx(((-1.0 + 0.01) / 2 - (19 * 0.01 - 1.0) / 20) / 3 * per_year, rel=1e-6)
+
+
 def test_profit_backed_by_cash_scores_above_profit_made_of_accruals() -> None:
     from equity_research.strategies.factors import accruals, cash_flow_yield  # noqa: PLC0415
 
@@ -224,6 +238,17 @@ def test_periods_against_measures_the_book_before_and_from_the_hold_out() -> Non
     assert abs(before["active_return"]) < 1e-12  # the same returns: nothing added
     assert after["active_return"] > 0.1
     assert after["benchmark_cagr"] == pytest.approx(before["cagr"])
+
+
+def test_periods_against_annualises_monthly_returns_as_months() -> None:
+    months = pd.date_range("2023-01-31", "2024-12-31", freq="ME")
+    bench = pd.Series(0.01, index=months)
+    book = pd.Series(0.02, index=months)
+    table = bt.periods_against(book, bench, "2024-01-01", periods_per_year=12)
+    before = {str(c): float(v) for c, v in table.iloc[0].items()}
+    assert before["months"] == 12
+    assert before["cagr"] == pytest.approx(1.02**12 - 1)  # twelve monthly returns are one year, not 12/252 of one
+    assert before["benchmark_cagr"] == pytest.approx(1.01**12 - 1)
 
 
 def test_deflating_by_more_trials_lowers_the_probability() -> None:

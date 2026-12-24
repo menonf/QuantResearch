@@ -6,17 +6,43 @@ from equity_research.ingest import reference as ref
 
 #: Interactive Brokers' fixed commission in basis points (read 2026-11-12): $0.005 a share at the segments' median
 #: share prices of 2024 in New York; 0.05 % of the trade in London.
-IBKR_BPS = {"SP500": 0.5, "SP400": 0.75, "SP600": 1.5, "FTSE100": 5.0, "FTSE250": 5.0, "FTSESC": 5.0}
+#: India's brokerage is taken as London's 0.05 %; its securities transaction tax (0.1 % of each side, a tax, not a
+#: commission) comes on top.
+IBKR_BPS = {
+    "SP500": 0.5,
+    "SP400": 0.75,
+    "SP600": 1.5,
+    "FTSE100": 5.0,
+    "FTSE250": 5.0,
+    "FTSESC": 5.0,
+    "IN100": 5.0,
+    "INMID150": 5.0,
+    "INSMALL250": 5.0,
+}
+TRANSACTION_TAX_BPS = {"IN100": 10.0, "INMID150": 10.0, "INSMALL250": 10.0}
 
 
 def test_each_segments_cost_covers_the_brokers_commission_with_room_for_the_spread() -> None:
     components = {c.index: c for u in ref.UNIVERSES for c in u.components}
     assert set(components) == set(IBKR_BPS)
     for index, c in components.items():
-        assert c.cost_bps >= 2 * IBKR_BPS[index], index  # the commission is at most half of the all-in cost
+        # the commission is at most half of the all-in cost beside the taxes on every trade
+        assert c.cost_bps >= TRANSACTION_TAX_BPS.get(index, 0.0) + 2 * IBKR_BPS[index], index
 
 
 def test_smaller_companies_cost_more_to_trade_and_to_borrow() -> None:
-    for large, mid, small in ((ref.LARGE, ref.MID, ref.SMALL), (ref.UK_LARGE, ref.UK_MID, ref.UK_SMALL)):
+    for large, mid, small in (
+        (ref.LARGE, ref.MID, ref.SMALL),
+        (ref.UK_LARGE, ref.UK_MID, ref.UK_SMALL),
+        (ref.IN_LARGE, ref.IN_MID, ref.IN_SMALL),
+    ):
         assert large.cost_bps < mid.cost_bps < small.cost_bps
         assert large.borrow_bps < mid.borrow_bps < small.borrow_bps
+
+
+def test_indias_indices_are_the_rules_segments_and_its_universes_name_their_levels() -> None:
+    assert [code for code, _ in ref.IN_RULE.segments] == ["IN100", "INMID150", "INSMALL250"]
+    assert ref.IN_RULE.size == 500
+    indices = {i.code: i for i in ref.INDEXES}
+    assert all(indices[code].country == "IN" and indices[code].currency == "INR" for code, _ in ref.IN_RULE.segments)
+    assert ("RIC", ".NIF500TRI") in ref.level_codes("IN") and ("RIC", ".NIF500TRI") not in ref.level_codes("GB")
