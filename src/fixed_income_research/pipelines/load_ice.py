@@ -27,7 +27,6 @@ from __future__ import annotations
 
 import datetime as dt
 import logging
-import os
 from pathlib import Path
 from typing import Any
 
@@ -44,7 +43,7 @@ from research_core.data.db.schema import vendor_id
 from research_core.data.db.upsert import upsert
 from research_core.data.identity import OPEN_START, add_identifiers, anchor_map, ensure_issuers, ensure_listings
 from research_core.data.raw_store import get_batch, land_file, mark, status
-from research_core.settings import SettingMissingError
+from research_core.settings import SettingMissingError, setting
 
 log = logging.getLogger(__name__)
 
@@ -56,7 +55,7 @@ DELETE_CHUNK = 1000
 
 def ice_folder() -> Path:
     """The folder the constituent files are downloaded to (``EQR_ICE_DIR``)."""
-    value = os.environ.get(FOLDER_SETTING)
+    value = setting(FOLDER_SETTING)
     if not value:
         raise SettingMissingError(f"the folder of ICE's constituent files is not configured: set {FOLDER_SETTING}")
     return Path(value)

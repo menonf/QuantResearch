@@ -81,8 +81,6 @@ CONSTRUCTIONS = ("quantile", "tilted")
 #: revision of analysts' consensus EPS over four months (0.4 / 0.3 / 0.2 / 0.1), for the same fiscal year, over the
 #: price - a true history, unlike the analysts' revision counts (``qgarp_estimates``).
 CACHE_FACTORS = frozenset({"consensus_revisions"})
-#: Benchmarks built from the universe's own members (``StrategyConfig.benchmark``); any other value is a fund symbol.
-OWN_BENCHMARKS = ("cap_weighted", "equal_weighted")
 
 
 @dataclass(frozen=True)

@@ -3,16 +3,31 @@
 The design and its reasons are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). These are the working rules that
 follow from it.
 
-## A change is done when
+## Before the first change
 
-```sh
-uv run ruff format . && uv run ruff check . && uv run mypy && uv run pytest
-uv run pytest -m integration        # when the change touches the database: on a LOCAL SQL Server, e.g.
-                                    #   EQR_DB_SERVER=<your machine>\SQLEXPRESS EQR_DB_NAME=quant_research_gate
-                                    #   (rolled back, or on throwaway databases; refused on Azure)
+Install every dependency group and make an empty database for the integration tests, on a **local** SQL Server
+(PowerShell; the variable holds for this terminal only and wins over `.env`):
+
+```powershell
+uv sync --all-groups
+$env:EQR_DB_NAME = "quant_research_gate"; uv run eqr create-database
 ```
 
-All four pass, the new behaviour has a test, and docstrings say *why* where the code cannot.
+## A change is done when
+
+```powershell
+uv run ruff format .
+uv run ruff check .
+uv run mypy
+uv run pytest                    # the unit tests: no database, no network, about a minute
+$env:EQR_DB_NAME = "quant_research_gate"; $env:EQR_SEC_USER_AGENT = "t t@example.com"
+uv run pytest -m integration     # when the change touches the database: about ten minutes
+```
+
+All pass, the new behaviour has a test, and docstrings say *why* where the code cannot. The integration tests roll
+back what they write or use throwaway databases of their own, and refuse to run on Azure. A migration added since the
+test database was made is applied to it with `uv run alembic upgrade head`. After changing a dependency, run `uv lock`
+and export `requirements.txt` again (the command is at its top): a test compares the two.
 
 ## Continuous integration
 
@@ -107,4 +122,6 @@ database, then `uv run alembic check` must report no differences.
   `qgarp.run_qgarp`, fixed income's `factor_strategy.run_factors` - all ending in `research_core.engine.finish.finish_run`:
   every run is registered, so the number of variants tried - and the deflated Sharpe ratio - is known.
 * Backtests end before the hold-out (`EQR_HOLDOUT_START`). Open it once, for a final strategy, and say so.
-* Notebooks only set parameters and display results; logic lives in the package with tests.
+* Notebooks only set parameters and display results; logic lives in the package with tests. What several notebooks
+  need is written once: `analytics/strategy_report.py` and `research/strategy_notebook.py` for the 21 notebooks 3.1-3.7,
+  `ml/study.py` for folder 5. Rerun the notebooks a change to them reaches.

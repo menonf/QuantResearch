@@ -189,6 +189,17 @@ def test_qgarp_counts_a_missing_rank_as_the_middle() -> None:
     assert gap.iloc[2] < gap.iloc[0]  # ...but alone, as coded, the worst revisions (-2) rank best
 
 
+def test_a_member_with_no_accounts_composite_is_told_apart_from_the_middle() -> None:
+    days = pd.to_datetime(["2005-01-31", "2005-01-31", "2005-02-28", "2005-02-28"])
+    comp = pd.DataFrame({"date": days, "listing_id": [1, 2, 1, 2]}).assign(
+        **dict.fromkeys(qg.ACCOUNT_COMPOSITES, np.nan), zscore_earnings_revisions_1_mth=1.0
+    )
+    comp.loc[0, "pct_rank_growth_composite"] = 50.0  # one composite is enough, even at the middle
+    known = qg.with_accounts(comp)
+    assert known.to_numpy().tolist() == [[True, False], [False, False]]  # revisions alone do not count
+    assert set(qg.ACCOUNT_COMPOSITES) == {name for name, _ in qg.QGARP_WEIGHTS if name.startswith("pct_rank_")}
+
+
 def test_qgarp_weights_are_configurable_and_spelled_one_way() -> None:
     assert qg.qgarp_weights(dict(qg.QGARP_WEIGHTS)) == qg.QGARP_WEIGHTS  # production's, in production's order
     momentum = {**dict(qg.QGARP_WEIGHTS), "zscore_momentum_composite": 0.2, "pct_rank_quality_defensive": 0.0}
@@ -296,14 +307,6 @@ def test_the_consensus_revisions_stand_in_for_the_revisions_and_are_ranked_as_th
     assert fixed["pct_rank_qgarp"].tolist()[0] < fixed["pct_rank_qgarp"].tolist()[2]
     assert qg.CONSENSUS_REVISIONS_1_MTH in qg.QGARP_INPUTS
     assert qg.CONSENSUS_REVISIONS_1_MTH not in dict(qg.QGARP_WEIGHTS)  # never production's
-
-
-def test_factor_panels_are_one_date_by_listing_panel_per_factor() -> None:
-    table = _table(3, earnings_yield=[0.05, 0.10, np.nan], pct_rank_qgarp=[1.0, 50.0, 100.0], beta=[np.nan] * 3)
-    panels = qg.factor_panels(table, ["earnings_yield", "pct_rank_qgarp", "beta", "not_a_column"])
-    assert set(panels) == {"earnings_yield", "pct_rank_qgarp"}  # no values or no column: left out
-    assert list(panels["earnings_yield"].iloc[0])[:2] == [0.05, 0.10]
-    assert list(panels["pct_rank_qgarp"].iloc[0]) == [-1.0, -50.0, -100.0]  # a composite: higher is better
 
 
 def test_every_factor_and_composite_names_its_kind_of_calculation() -> None:

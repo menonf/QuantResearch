@@ -7,7 +7,7 @@ it, so a vendor-side rename is found on the first request, not as silently empty
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -126,6 +126,13 @@ def memberships(snapshot: pd.DataFrame, events: pd.DataFrame, start: str) -> pd.
 def members_today(snapshot: pd.DataFrame) -> list[str]:
     """The RICs in today's member list (``0#<chain>``): an open spell of one ended with no leave event only if not."""
     return [str(r) for r in _take(snapshot, {}, "index members")["ric"].dropna()]
+
+
+def past_members(raw: pd.DataFrame) -> list[str]:
+    """The RICs in an index's member list of a past day (:data:`~.fields.PAST_MEMBER_FIELDS`); none if LSEG has none."""
+    if f.PAST_MEMBER_COLUMN not in raw.columns:
+        return []
+    return [str(r) for r in rics.blank_to_none(raw[f.PAST_MEMBER_COLUMN]).dropna()]
 
 
 # ---------------------------------------------------------------- listings
@@ -252,6 +259,24 @@ def isin_history(raw: pd.DataFrame) -> pd.DataFrame:
     return out[["ric", "isin", "valid_from", "valid_to"]].reset_index(drop=True)
 
 
+def own_isins(attrs: pd.DataFrame, history: pd.DataFrame) -> pd.DataFrame:
+    """``history`` (:func:`isin_history`) without the ISINs that another live RIC of ``attrs`` holds today.
+
+    Two RICs trading today under two ISINs are two shares, whatever the past says: LSEG's history gives National
+    Standard (``NATI.NS``) the ISIN of Protean eGov (``PROO.NS``) for 2014, and joined by it the two were one listing,
+    each refresh writing the prices of whichever was asked last (found 2026-12-27, the only case in 2,370 live RICs).
+    A retired RIC keeps every ISIN it had: that is how a renamed line is found.
+    """
+    live = attrs[~attrs["ric"].map(rics.is_retired)].dropna(subset=["isin"])
+    held = dict(zip(live["ric"].astype(str), live["isin"].astype(str), strict=True))
+    today = set(held.values())
+    others = [
+        ric in held and isin != held[ric] and isin in today
+        for ric, isin in zip(history["ric"].astype(str), history["isin"].astype(str), strict=True)
+    ]
+    return history[~pd.Series(others, index=history.index, dtype=bool)].reset_index(drop=True)
+
+
 def isin_groups(attrs: pd.DataFrame, history: pd.DataFrame) -> pd.Series:
     """``ric -> key``: RICs that ever shared an ISIN get one key (the smallest ISIN of their group); others none.
 
@@ -284,14 +309,18 @@ def dated_isins(attrs: pd.DataFrame, history: pd.DataFrame) -> pd.DataFrame:
     """``[ric, value, valid_from, valid_to]``: each RIC's ISINs as identifiers, dated where LSEG's history dates them.
 
     A line's first ISIN holds from the start (``valid_from`` None: the identifiers' open start), each later one from
-    the day it took effect; a RIC LSEG gives no history for keeps today's ISIN undated.
+    the day it took effect. Today's ISIN is undated where LSEG gives a RIC no history, or a live one a history that
+    does not know it yet: it is asked to the start of the month, and Bosch's new ISIN of 2026-12-23 came after.
     """
     h = history.sort_values(["ric", "valid_from"])
     first = h.groupby("ric").cumcount() == 0
     dated = h.assign(
         valid_from=pd.to_datetime(h["valid_from"]).where(~first), valid_to=pd.to_datetime(h["valid_to"])
     ).rename(columns={"isin": "value"})
-    plain = attrs.loc[~attrs["ric"].isin(set(h["ric"])), ["ric", "isin"]].dropna().rename(columns={"isin": "value"})
+    latest = h[h["valid_to"].isna()].drop_duplicates("ric", keep="last").set_index("ric")["isin"]
+    retired = attrs["ric"].map(rics.is_retired).astype(bool)
+    unknown = ~attrs["ric"].isin(set(h["ric"])) | (~retired & (attrs["ric"].map(latest) != attrs["isin"]))
+    plain = attrs.loc[unknown, ["ric", "isin"]].dropna().rename(columns={"isin": "value"})
     undated = pd.Series(pd.NaT, index=plain.index, dtype="datetime64[ns]")
     plain = plain.assign(valid_from=undated, valid_to=undated)
     cols = ["ric", "value", "valid_from", "valid_to"]
@@ -404,6 +433,48 @@ def share_lines(attrs: pd.DataFrame) -> dict[str, str]:
         if not hits.empty:
             out[code] = out[str(hits["ric"].iloc[0])]
     return out
+
+
+def just_retired(codes: Iterable[str], held: pd.DataFrame) -> dict[str, str]:
+    """``{a live RIC we hold: how LSEG spells it now}`` for the shares that left the market since we stored them.
+
+    LSEG respells a RIC when its share stops trading (``AES.N`` -> ``AES.N^L26``) and gives the new spelling no ISIN
+    for weeks: only the RIC says the two are one share. ``codes`` are the RICs LSEG names today; ``held`` is
+    ``[ric, listing_id, stored]``, every RIC of ours and the day it was written. The share that held the RIC that day
+    is the one that retired, if it did so in that month or later: an earlier holder is another share (``VAL.N^F17`` was
+    Valspar, ``VAL.N^L26`` is Valaris), and so is a retired one stored beside the live one (``SUPN.OQ^K26`` is Supernus,
+    ``SUPN.OQ`` Indivior, which bought it and took its ticker). A pair already on one listing is left as it is while
+    LSEG names both: the share came back under its old RIC.
+    """
+    current = {str(c) for c in codes}
+    listing = dict(zip(held["ric"], held["listing_id"], strict=True))
+    stored = dict(zip(held["ric"], pd.to_datetime(held["stored"]).dt.normalize(), strict=True))
+    ended = {c: on for c in current if (on := rics.retired_on(c)) is not None}
+    out: dict[str, str] = {}
+    for code in sorted(ended, key=lambda c: (ended[c], c)):
+        live = code.split("^", 1)[0]
+        if live not in stored or ended[code] < stored[live].replace(day=1):
+            continue
+        if code in stored:
+            beside = listing[code] != listing[live] and stored[code] <= stored[live]
+            if live in current or beside:
+                continue
+        out.setdefault(live, code)  # the first to retire after that day
+    return out
+
+
+def moved_shares(attrs: pd.DataFrame, held: Mapping[str, int], isins: Mapping[str, int]) -> dict[str, int]:
+    """``{a RIC new to us: the listing it is a new name of}`` for the shares that changed exchange.
+
+    ``held`` is this market's ``{RIC: listing}``, ``isins`` every current ISIN's listing. The share is known by its
+    ISIN, among this market's live ones only (a company listed in London and New York has one ISIN and two listings),
+    and only where LSEG names it by none of the RICs we hold: named by both, :func:`share_lines` makes them one.
+    """
+    named = {held[r] for r in attrs["ric"] if r in held}
+    live = {listing for ric, listing in held.items() if not rics.is_retired(ric)}
+    new = attrs[~attrs["ric"].isin(list(held)) & ~attrs["ric"].map(rics.is_retired)]
+    listing = {str(r): isins.get(str(isin)) for r, isin in zip(new["ric"], new["isin"], strict=True)}
+    return {ric: i for ric, i in listing.items() if i is not None and i in live - named}
 
 
 def listing_identifiers(attrs: pd.DataFrame) -> pd.DataFrame:
@@ -574,9 +645,11 @@ CLOSE_AGREEMENT = 1e-4
 def closes_agree(fresh: pd.DataFrame, held: pd.DataFrame) -> set[str]:
     """The RICs whose ``fresh`` closes equal the ``held`` ones on every day both have, sharing at least one day.
 
-    ``fresh`` and ``held``: ``[ric, trade_date, close]``. India's ``TR.PriceClose`` comes adjusted for every capital
-    change after its day (:mod:`.fields`, India): where it still equals the official closes already stored, no change
-    has come since, and its new days are unadjusted too. A RIC that differs anywhere, or shares no day, is not taken.
+    ``fresh`` and ``held``: ``[ric, trade_date, close]``. A refresh's ``TR.PriceClose`` comes adjusted for every split,
+    spin-off and special dividend after its day (:data:`~.fields.DAILY_FIELDS`): where it still equals the closes
+    already stored, none has come since, and its new days are unadjusted too. A RIC that differs anywhere, or shares no
+    day, is not taken. Until 2026-12-27 only India's were checked, and 20 US and London shares had weeks of good
+    closes overwritten (SiTime: 417.90 became 139.30, a fall of 69 % in a day that nothing explained).
     """
     both = fresh.merge(held, on=["ric", "trade_date"], suffixes=("", "_held"))
     if both.empty:
@@ -733,73 +806,104 @@ def confirm_by_share_count(
     if counts.empty or closes.empty:
         return changes
     out = changes.copy()
-    by_ric = {str(r): g.set_index("trade_date")["close"].sort_index() for r, g in closes.groupby("ric")}
+    prices = {str(r): g.set_index("trade_date")["close"].sort_index() for r, g in closes.groupby("ric")}
     shares = {str(r): g.set_index("as_of_date")["shares"].sort_index() for r, g in counts.groupby("ric")}
-
-    def count_ratio(ric: str, day: pd.Timestamp) -> float:
-        """Shares outstanding after ``day`` per share before it; NaN without a count on both sides."""
-        s = shares.get(ric)
-        if s is None:
-            return float("nan")
-        near = pd.Timedelta(days=SHARE_COUNT_DAYS)
-        before, after = s[(s.index < day) & (s.index >= day - near)], s[(s.index >= day) & (s.index <= day + near)]
-        if before.empty or after.empty or before.iloc[-1] <= 0:
-            return float("nan")
-        return float(after.iloc[0] / before.iloc[-1])
-
-    def whole(ratio: float) -> float | None:
-        """The whole exchange ``ratio`` is (:data:`WHOLE_EXCHANGES`), if any."""
-        n = max(round(ratio if ratio >= 1 else 1 / ratio), 1)
-        for exact in (float(n) if ratio >= 1 else 1 / n, *WHOLE_EXCHANGES):
-            if abs(np.log(ratio / exact)) <= WHOLE_TOLERANCE:
-                return exact
-        return None
-
-    def counted(ratio: float, ric: str, day: pd.Timestamp) -> bool:
-        c = count_ratio(ric, day)
-        return bool(np.isfinite(c) and c > 0 and abs(np.log(c / ratio)) <= SHARE_COUNT_TOLERANCE)
-
-    # 1. LSEG's splits the price moved towards but not far enough
-    open_ = out[(out["action_type"] == "split") & ~out["verified"]]
-    for i, ric, ex_date, ratio in zip(open_.index, open_["ric"], open_["ex_date"], open_["ratio"], strict=True):
-        day, px = pd.Timestamp(ex_date), by_ric.get(str(ric))
-        if px is None or not counted(float(ratio), str(ric), day):
+    unconfirmed = out[(out["action_type"] == "split") & ~out["verified"]]
+    for i, ric, ex_date, ratio in zip(
+        unconfirmed.index, unconfirmed["ric"], unconfirmed["ex_date"], unconfirmed["ratio"], strict=True
+    ):
+        px, day = prices.get(str(ric)), pd.Timestamp(ex_date)
+        if px is None or not _near(_count_ratio(shares.get(str(ric)), day), float(ratio)):
             continue
-        rel = (px / px.shift(1)).dropna()
-        moves = pd.Series(np.log(rel[rel > 0].to_numpy()), index=rel[rel > 0].index)
-        days = [d for d in [day, *px.index[px.index > day][:days_after]] if d in moves.index]
-        # its way: a 1-for-20 (ratio 0.05) raises the price
-        towards = [d for d in days if -moves[d] * np.sign(np.log(float(ratio))) >= jump]
-        if towards:
-            out.loc[i, ["ex_date", "verified"]] = [max(towards, key=lambda d: abs(moves[d])), True]
+        moved = _day_moved_towards(px, day, float(ratio), days_after, jump)
+        if moved is not None:
+            out.loc[i, "ex_date"] = moved
+            out.loc[i, "verified"] = True
+    found = [
+        (ric, "split", day, ratio, True)
+        for ric, factors in _day_factors(out[out["verified"]], held, list(prices)).items()
+        if ric in shares
+        for day, ratio in _unexplained_splits(prices[ric], shares[ric], factors, jump)
+    ]
+    extra = pd.DataFrame(found, columns=out.columns).astype({"verified": bool})
+    return pd.concat([p for p in (out, extra) if not p.empty] or [out], ignore_index=True)
 
-    # 2. jumps no kept action explains
-    def factors(rows: pd.DataFrame) -> pd.Series:
-        """``(ric, day) -> ratio``: one day's actions act together."""
+
+def _count_ratio(counts: pd.Series | None, day: pd.Timestamp) -> float:
+    """Shares outstanding after ``day`` per share before it; NaN without a count within reach on both sides."""
+    if counts is None:
+        return float("nan")
+    near = pd.Timedelta(days=SHARE_COUNT_DAYS)
+    before = counts[(counts.index < day) & (counts.index >= day - near)]
+    after = counts[(counts.index >= day) & (counts.index <= day + near)]
+    if before.empty or after.empty or before.iloc[-1] <= 0:
+        return float("nan")
+    return float(after.iloc[0] / before.iloc[-1])
+
+
+def _near(counted: float, ratio: float) -> bool:
+    """Whether the share count moved by ``ratio`` (:data:`SHARE_COUNT_TOLERANCE`); a missing count never did."""
+    return bool(np.isfinite(counted) and counted > 0 and abs(np.log(counted / ratio)) <= SHARE_COUNT_TOLERANCE)
+
+
+def _whole_exchange(ratio: float) -> float | None:
+    """The whole exchange ``ratio`` is (:data:`WHOLE_EXCHANGES`), if any."""
+    n = max(round(ratio if ratio >= 1 else 1 / ratio), 1)
+    for exact in (float(n) if ratio >= 1 else 1 / n, *WHOLE_EXCHANGES):
+        if abs(np.log(ratio / exact)) <= WHOLE_TOLERANCE:
+            return exact
+    return None
+
+
+def _day_moved_towards(
+    px: pd.Series, day: pd.Timestamp, ratio: float, days_after: int, jump: float
+) -> pd.Timestamp | None:
+    """The day (``day`` or the ``days_after`` trading days after it) the price moved most a split's way, if any did.
+
+    Its way: a 1-for-20 consolidation (ratio 0.05) raises the price. A move under ``jump`` does not count.
+    """
+    moves = (px / px.shift(1)).dropna()
+    moves = moves[moves > 0]
+    logs = pd.Series(np.log(moves.to_numpy()), index=moves.index)
+    days = [d for d in [day, *px.index[px.index > day][:days_after]] if d in logs.index]
+    towards = [d for d in days if -logs[d] * np.sign(np.log(ratio)) >= jump]
+    return max(towards, key=lambda d: abs(logs[d])) if towards else None
+
+
+def _day_factors(confirmed: pd.DataFrame, held: pd.DataFrame | None, codes: list[str]) -> dict[str, pd.Series]:
+    """Each code's ``day -> ratio`` of the actions that explain it: one day's actions act together (their product).
+
+    A day LSEG's answer explains takes its factor; another, the stored actions' (under the line's other codes).
+    """
+
+    def by_day(rows: pd.DataFrame) -> pd.Series:
         rows = rows.assign(ric=rows["ric"].astype(str), ex_date=pd.to_datetime(rows["ex_date"]))
         return rows.groupby(["ric", "ex_date"])["ratio"].prod()
 
-    # a day LSEG's answer explains takes its factor; another, the stored actions' (under the line's other codes)
-    day_factor = factors(out[out["verified"]])
+    factors = by_day(confirmed)
     if held is not None and not held.empty:
-        day_factor = day_factor.combine_first(factors(held))
-    explained = {str(r): g.droplevel(0) for r, g in day_factor.groupby(level=0)}
+        stored = by_day(held)
+        factors = stored if factors.empty else factors.combine_first(stored)
+    known = {str(r): g.droplevel(0) for r, g in factors.groupby(level=0)}
+    return {code: known.get(code, pd.Series(dtype=float)) for code in codes}
+
+
+def _unexplained_splits(
+    px: pd.Series, counts: pd.Series, factors: pd.Series, jump: float
+) -> list[tuple[pd.Timestamp, float]]:
+    """``(day, ratio)`` of each jump no action explains that the share count says was a whole exchange."""
+    moves = (px / px.shift(1)).dropna()
+    moves = moves[moves > 0]
+    left = moves * factors.reindex(moves.index).fillna(1.0)
     found = []
-    for ric, px in by_ric.items():
-        if ric not in shares:
+    for day in left.index[np.abs(np.log(left)) > jump]:
+        ratio = _count_ratio(counts, pd.Timestamp(day))
+        if not _near(ratio, 1 / left[day]):
             continue
-        moves = (px / px.shift(1)).dropna()
-        moves = moves[moves > 0]
-        adjusted = moves * explained.get(ric, pd.Series(dtype=float)).reindex(moves.index).fillna(1.0)
-        for day in adjusted.index[np.abs(np.log(adjusted)) > jump]:
-            ratio = count_ratio(ric, pd.Timestamp(day))
-            if not (np.isfinite(ratio) and ratio > 0) or abs(np.log(adjusted[day] * ratio)) > SHARE_COUNT_TOLERANCE:
-                continue
-            exact = whole(ratio)
-            if exact is not None:
-                found.append((ric, "split", pd.Timestamp(day), exact, True))
-    extra = pd.DataFrame(found, columns=out.columns).astype({"verified": bool})
-    return pd.concat([p for p in (out, extra) if not p.empty] or [out], ignore_index=True)
+        exact = _whole_exchange(ratio)
+        if exact is not None:
+            found.append((pd.Timestamp(day), exact))
+    return found
 
 
 # ---------------------------------------------------------------- share counts

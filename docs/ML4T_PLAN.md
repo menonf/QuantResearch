@@ -1,5 +1,10 @@
 # Plan: the ideas of *Machine Learning for Trading* (3rd edition) on this repository's data
 
+> **Notebook numbers are today's throughout, in the log's old entries too** (renumbered on 14 November and 26 December
+> 2026). Old commits still show earlier ones: 6.1 to
+> 6.11 are now 5.1 to 5.11, and "Learned value (3.4)" is notebook 3.7. The registry of runs was emptied on 26 December
+> 2026, so the run numbers in the log are no longer in it.
+
 A working plan, kept up to date as phases land: tick the boxes, note what changed and why. The design rules in
 `ARCHITECTURE.md` and the working rules in `CONTRIBUTING.md` apply to all of it; the compatibility rules below are
 what keeps the existing research and notebooks unchanged while it grows.
@@ -77,7 +82,7 @@ do not hold yet; where it can be had free or from LSEG they are scoped in "Other
   tests on synthetic panels with known answers.
 * **Artifact store** (`research_core/data/artifact_store.py`, bound to the returns method in
   `equity_research/data/artifacts.py`): labels, features and predictions as Parquet under
-  `data/<db name>/research/<asset class>/<kind>/<name>-<hash>.parquet`, each with a sidecar recording its config, the data snapshot
+  `data/<azure|local>/<db name>/research/<asset class>/<kind>/<name>-<hash>.parquet`, each with a sidecar recording its config, the data snapshot
   (max `loaded_at`) and the code version - computed once per data version, like the book's `labels/*.parquet` plus
   `.digest`. `data/` is not in git.
 * **Training runs are registered runs.** A fitted model configuration is a row in `research.run` (no schema change):
@@ -105,8 +110,8 @@ do not hold yet; where it can be had free or from LSEG they are scoped in "Other
    do not move.
 3. **A new table is migrated in every local database before it joins the cache.** `ResearchCache.sync` and
    `copy-database` walk every table in the schema; a database without the table would fail. Verify the migration on
-   a local database first (the integration tests' scratch databases, `quant_research_gate`), then migrate the working
-   database (`quant_research_local`) in the same change, and Azure only with confirmation.
+   a local database first (the integration tests' scratch databases, `quant_research_gate`), then migrate the local
+   `quant_research` in the same change, and Azure's only with confirmation.
 4. **Lock changes are read before they are kept.** A dependency group that moves numpy, pandas, scikit-learn, scipy,
    duckdb or pyarrow is a decision, not a side effect (`learned_value.py`'s model and every notebook number depend on
    them).
@@ -125,8 +130,9 @@ do not hold yet; where it can be had free or from LSEG they are scoped in "Other
 
 Each phase is done when the gate passes (`ruff format`, `ruff check`, `mypy`, unit tests; integration tests when the
 database is touched), `ARCHITECTURE.md` lists the new modules and notebook, the notebook runs from start to finish on
-the working database (`quant_research_local`; Azure `equity_research` until 2026-11-13), and the regression check
-(rule 5) shows no change.
+the working database (`quant_research`, on Azure or local, since 2026-12-24; `quant_research_local`, since deleted,
+before it, Azure's
+`equity_research` until 2026-11-13), and the regression check (rule 5) shows no change.
 
 ### P0 - Groundwork: protocol, labels, folds, evaluation (chapters 6, 7)
 
@@ -358,47 +364,45 @@ by migration with gates and audit rules, migrated in every local database (rule 
   18.4 million rows, every table's rows and checksum equal; raw zone 1,065 files equal); its cache seeded from the
   local one and synced. Phases run on `equity_research` from here; the regression baseline (rule 5) is taken there.
 * 2026-11-06 - notebooks grouped into folders (`1_data_load`, `2_index_replication`, `3_investment_strategies`,
-  `4_portfolio_analytics`) and numbered folder.position; this plan's notebooks become 5.1-5.9 in
-  `5_machine_learning/` (they were 12-20, which clashed with the QGARP and FTSE notebooks).
-* 2026-11-07 - notebook 5.1 `5_analysis/01_choosing_ml_algorithm` and `research/model_choice.py`: the book's
-  eight learners (*Build Your Own AI Investor*) compared by out-of-sample rank IC and chosen walk-forward, registry
-  family `ml_model_choice_lo`. Its IC and Newey-West t-statistic are the first pieces of P0's `evaluation.py`.
-  Result (runs 130-139, 10 trials): no learner's mean rank IC over 2009-2023 differs from zero (best +0.003, t +0.5);
-  portfolios 12.6-14.7 % a year against SPTM's 13.7 %, best deflated active Sharpe 28 % (KNN, never chosen). Tree
-  fits follow row order and last-bit float noise between loads, so inputs are now sorted and rounded to float32
-  before fitting (runs 120-129 predate both, 130-139 the rounding).
-* 2026-11-07 - notebook 5.2 `5_analysis/02_choosing_ml_algorithm_v2` and `research/model_choice_v2.py` (family
-  `ml_model_choice_v2_lo`, runs 150-159; 140-149 are its first execution, deflated by 1-10 trials): percentile target
-  and features, settings for a weak signal (depth-2 histogram boosting, leaves of 500, 500 neighbours, elastic net
-  tuned by blocked CV), 8 price / size / issuance / surprise / growth features. Rank IC now +0.04 to +0.06 (five with
-  t 2.0-2.6) but portfolios unchanged (13.3-15.2 % a year against SPTM's 13.7 %, best deflated 46 % / 33 % over both
-  families): a percentile target learns medians (avoid volatile shares) while a portfolio earns means. Open for a
-  version 3: an excess-return target with trimmed extremes; a flat forecast should score IC 0 and hold the index
-  (the elastic net's flat 2011-2014 held cash and froze the choice 2012-2016). `strategy.deflated_active` and
+  `4_portfolio_analytics`) and numbered folder.position; this plan's notebooks go in a folder of their own,
+  `5_machine_learning/`.
+* 2026-11-07 - a model-choice study, its first notebook (`5_analysis/01_choosing_ml_algorithm`, removed on 2026-11-14
+  with the two below) and `research/model_choice.py`: the book's eight learners (*Build Your Own AI Investor*)
+  compared by out-of-sample rank IC and chosen walk-forward, registry family `ml_model_choice_lo`. Its IC and
+  Newey-West t-statistic are the first pieces of P0's `evaluation.py`. Result (runs 130-139, 10 trials): no learner's
+  mean rank IC over 2009-2023 differs from zero (best +0.003, t +0.5); portfolios 12.6-14.7 % a year against SPTM's
+  13.7 %, best deflated active Sharpe 28 % (KNN, never chosen). Tree fits follow row order and last-bit float noise
+  between loads, so inputs are now sorted and rounded to float32 before fitting (runs 120-129 predate both, 130-139
+  the rounding).
+* 2026-11-07 - the study's second notebook `5_analysis/02_choosing_ml_algorithm_v2` and `research/model_choice_v2.py`
+  (family `ml_model_choice_v2_lo`, runs 150-159; 140-149 are its first execution, deflated by 1-10 trials): percentile
+  target and features, settings for a weak signal (depth-2 histogram boosting, leaves of 500, 500 neighbours, elastic
+  net tuned by blocked CV), 8 price / size / issuance / surprise / growth features. Rank IC now +0.04 to +0.06 (five
+  with t 2.0-2.6) but portfolios unchanged (13.3-15.2 % a year against SPTM's 13.7 %, best deflated 46 % / 33 % over
+  both families): a percentile target learns medians (avoid volatile shares) while a portfolio earns means. Open for a
+  version 3: an excess-return target with trimmed extremes; a flat forecast should score IC 0 and hold the index (the
+  elastic net's flat 2011-2014 held cash and froze the choice 2012-2016). `strategy.deflated_active` and
   `runs.score_metrics` added for studies spanning families.
-* 2026-11-07 - notebook 5.3 `5_analysis/03_choosing_ml_algorithm_v3` and `research/model_choice_v3.py` (family
-  `ml_model_choice_v3_lo`, runs 160-169): version 2 with a clipped (1 %/99 %) excess-return target, the choice by the
-  top-30 % spread, a flat forecast scoring 0 and holding the largest companies. Worse: the elastic net was flat on
-  all 192 month-ends, the other models' top spreads -1.4 % to +1.3 % (rank IC ~0), and the models learned to buy past
-  losers - 2008-2009 decision dates carry 70 % of the squared target in the 2011 window (20 % in 2024), 2020 another
-  19 %. The choice held the largest companies 2011-2021, then switched to the decision tree and lost 13.2 and 10.0
-  points in 2023-2024. Thirty trials over three families, none deflated above 25 %: the line stops here; what is
+* 2026-11-07 - the study's third notebook `5_analysis/03_choosing_ml_algorithm_v3` and `research/model_choice_v3.py`
+  (family `ml_model_choice_v3_lo`, runs 160-169): version 2 with a clipped (1 %/99 %) excess-return target, the choice
+  by the top-30 % spread, a flat forecast scoring 0 and holding the largest companies. Worse: the elastic net was flat
+  on all 192 month-ends, the other models' top spreads -1.4 % to +1.3 % (rank IC ~0), and the models learned to buy
+  past losers - 2008-2009 decision dates carry 70 % of the squared target in the 2011 window (20 % in 2024), 2020
+  another 19 %. The choice held the largest companies 2011-2021, then switched to the decision tree and lost 13.2 and
+  10.0 points in 2023-2024. Thirty trials over three families, none deflated above 25 %: the line stops here; what is
   left (shorter horizons, purged CV, feature triage) is P0-P1.
-  The folder `5_analysis` now holds notebook 5.1, so this plan's `5_machine_learning` numbering (5.1-5.9) clashes:
-  to settle before P0's notebook is written.
-* 2026-11-07 - P0 started. Numbering settled: `5_analysis` keeps 5.1-5.3 and this plan's notebooks become 6.1-6.9 in
-  `notebooks/6_machine_learning/`. Open decision 1 taken: the baseline commit `4e16099` (the reference PDFs in `docs/`
-  stay out of git), so runs from here record a code version.
+* 2026-11-07 - P0 started. Open decision 1 taken: the baseline commit `4e16099` (the reference PDFs in `docs/` stay out
+  of git), so runs from here record a code version.
 * 2026-11-07 - P0 done. `store.py`, `labels.py`, `validation.py`, `evaluation.py`, `regression.py` and
   `registry.record_search`, with tests; `model_choice` now takes its IC and Newey-West t from `evaluation`. Regression
   baseline taken on commit `4e16099`, data snapshot 2026-11-02T09:38:38 (7 strategy families rerun, the risk model
-  rebuilt: 188 numbers); measured again with P0's code: 0 differ. Notebook 6.1: three of nine known factors survive
+  rebuilt: 188 numbers); measured again with P0's code: 0 differ. Notebook 5.1: three of nine known factors survive
   Benjamini-Hochberg at 10 % against next month's return (issuance t 3.85, cash-flow yield 2.98, quality 2.42);
   momentum and the earnings surprise are fast signals, low volatility, quality and issuance slow; a day's move covers
   2.5 round trips, 63 days' 20 - P1 starts from monthly labels and slow signals.
 * 2026-11-07 - P1 built: `features.py` (16 price-volume features, the book's 18 ratios and 5 account extras, calendar),
   `model_features.py` (GARCH, HAR, fractional differencing, Kalman trend, break statistic, market regime) and
-  notebook 6.2; features kept in the artifact store (kind `features`, 45 company features, 360,361 member-months).
+  notebook 5.2; features kept in the artifact store (kind `features`, 45 company features, 360,361 member-months).
   Triage against next month's return, 2005-2024, Benjamini-Hochberg at 10 % over 45 features: two discoveries, both
   existing factors - share-count change (t -3.85; the issuance factor, rank correlation -1.00) and ROCE (t +2.99;
   0.83 with quality). Nine near-misses at |t| 2.0-2.5 (profitability, volatility in five forms, sales growth, zero
@@ -407,33 +411,33 @@ by migration with gates and audit rules, migrated in every local database (rule 
   Regression check after P1: 188 numbers, 0 differ (`regression.py` now reads every registered run before the
   first rerun, as the serverless database paused mid-check once).
 * 2026-11-08 - P2 built: `linear.py` (ridge, lasso, elastic net, logistic; nested purged tuning; coefficient
-  stability; split conformal; the composite) and notebook 6.3, 27 trials in `ml4t_linear_monthly`. Out of sample
+  stability; split conformal; the composite) and notebook 5.3, 27 trials in `ml4t_linear_monthly`. Out of sample
   2015-2024 against next month's return: logistic IC +0.0236 (t 2.67), ridge +0.0139, elastic net +0.0087, lasso
   +0.0053; the composite of issuance and ROCE +0.0249 (t 3.18; flattered: chosen by a triage that saw the test years).
   No model beats it (logistic -0.0013, t -0.18), at four times its turnover. Conformal 90 % intervals cover 89 %, 30
   times wider than the predictions vary. A flat forecast now scores IC 0 in every tuning loop (`ic_flat_zero`).
   Dependency group `ml` added (lightgbm 4.7.0, optuna 5.0.0; the core libraries unmoved).
 * 2026-11-08 - P7 built: `causal.py` (DML with cross-fitting on purged date blocks, date-clustered errors; OLS
-  comparisons; the factor zoo with Benjamini-Hochberg) and notebook 6.9. Momentum 12-1, 2005-2024: no effect, alone
+  comparisons; the factor zoo with Benjamini-Hochberg) and notebook 5.9. Momentum 12-1, 2005-2024: no effect, alone
   (-0.09 %, t -0.22), with linear controls or by DML (-0.05 %, t -0.15), in either half. Factor zoo of the 11
   triage survivors and near-misses, each against all the others: only zero-return days (t -3.21), the GARCH forecast
   (-2.84) and idiosyncratic volatility (-2.60) keep an effect; share-count change (t -1.54) and ROCE (-0.03) do not -
   the low-volatility / illiquidity effect is the common thread of P1-P7.
 * 2026-11-08 - P5 built: `latent.py` (managed portfolios; PCA, RP-PCA, IPCA by ALS; observed factors; total R2,
-  pricing error, SDF Sharpe, walk-forward 2015-2024), `autoencoder.py` (CA1 on torch) and notebook 6.7. Dependency
+  pricing error, SDF Sharpe, walk-forward 2015-2024), `autoencoder.py` (CA1 on torch) and notebook 5.7. Dependency
   group `deep` added (torch 2.15.0 CPU; the core libraries unmoved). IPCA with 5 factors: total R2 98.2 %, pricing
   error 0.011 % a month, SDF Sharpe 1.29 - better on all three than BFRE's 24 factors (94.5 %, 0.020 %, 0.30) or its
   market and styles (94.5 %, 0.021 %, 0.89). RP-PCA prices better than PCA. The autoencoder (one seed, CPU-sized)
   stalled near one factor's worth (92.0 %). The market carries 92 % of the managed portfolios' second moment.
 * 2026-11-08 - P3 built: `boosting.py` (LightGBM grid of 3 losses x 3 leaf profiles tuned per fold; Optuna, 40 trials
-  on 2005-2014; TreeSHAP; conformal) and notebook 6.4, 51 trials in `ml4t_gbm_monthly`. Huber with large trees won 9
+  on 2005-2014; TreeSHAP; conformal) and notebook 5.4, 51 trials in `ml4t_gbm_monthly`. Huber with large trees won 9
   folds of 10; LambdaRank's validation IC was negative. Out of sample 2015-2024: GBM grid IC +0.0286 (t 2.74), Optuna
   +0.0265 (t 2.56) - the best so far, but not significantly above the composite (+0.0037, t 0.29) or logistic
-  (+0.0050, t 0.40); only above 3.4's learned value (+0.0041; difference t 2.15). Top-minus-bottom fifth +0.62-0.73 %
+  (+0.0050, t 0.40); only above 3.7's learned value (+0.0041; difference t 2.15). Top-minus-bottom fifth +0.62-0.73 %
   a month (twice the composite's) at 53-56 % turnover a month. SHAP: zero-return days, the fractionally differenced
   price and the GARCH forecast lead in every fold. Validation +0.044 against +0.029 out of sample.
 * 2026-11-08 - P6 built: `deep.py` (weekly NLinear, LSTM, TSMixer on 52-week rank sequences; an 8-network MLP
-  ensemble on the features; seeded, deterministic, targets scaled for training) and notebook 6.8, 4 architectures in
+  ensemble on the features; seeded, deterministic, targets scaled for training) and notebook 5.8, 4 architectures in
   `ml4t_deep`. Weekly ICs: NLinear +0.0071, LSTM +0.0060, TSMixer +0.0014 - all below last week's reversal (+0.0135,
   t 2.04). MLP ensemble monthly IC +0.0219 (t 2.36): above ridge, lasso, elastic net (t 2.05-2.91), level with
   logistic, GBM and the composite. Across P2, P3 and P6 (82 registered configurations) no model's IC is
@@ -441,7 +445,7 @@ by migration with gates and audit rules, migrated in every local database (rule 
 * 2026-11-08 - P4 built: `allocation.py` (decile and top-K books; equal, inverse volatility, HRP, mean-variance on
   the risk model; volatility target, drawdown control, half Kelly), `ml_strategy.py` (backtests, registry family
   `ml4t_strategy_monthly`, 44 strategies, runs 275-318) and `assessment.py` (cost grids, break-even, VaR/CVaR, IC
-  drift, transfer coefficient, White's Reality Check raw and studentised, Rademacher bounds); notebooks 6.5 and 6.6.
+  drift, transfer coefficient, White's Reality Check raw and studentised, Rademacher bounds); notebooks 5.5 and 5.6.
   Every long-only equal-weighted book trails SPTM (-0.8 to -3.6 % a year); the best long-only is logistic
   mean-variance (+1.4 %, IR 0.28, deflated 9 %); overlays all cost return. Best overall: the composite long-short
   mean-variance (Sharpe 0.70, deflated 49 %, break-even at 3.0x costs). Boosting ranks best before costs (Sharpe
@@ -455,10 +459,10 @@ by migration with gates and audit rules, migrated in every local database (rule 
   filing index), no RAG or knowledge graphs, no minute bars.
 * 2026-11-08 - P10 built: `synthetic.py` (stationary block bootstrap of whole days; a factor model of 5 principal
   components with GARCH(1,1)-t factors and Student-t residuals; a two-state regime-switching factor model fitted by
-  Baum-Welch; stylized facts; a discriminator; books held on synthetic paths) and notebook 6.11. Realism: a
+  Baum-Welch; stylized facts; a discriminator; books held on synthetic paths) and notebook 5.11. Realism: a
   classifier tells bootstrap months from real ones 49 % of the time (chance), factor GARCH 78 %, regime 68 %; all
   match the stocks' co-movement (0.28-0.29 against 0.30), the factor models miss single-stock volatility clustering.
-  Four 6.5 books on 200 paths per generator, which keep their exposures but break forecast-to-month: the real decade
+  Four 5.5 books on 200 paths per generator, which keep their exposures but break forecast-to-month: the real decade
   beat 94-100 % of the factor models' paths for all four (96-100 % of bootstrap paths for the mean-variance long-short
   books; 72 % for the composite's equal-weighted one, 69 % for the long-only logistic book). Without selection the
   long-short books lose money on 89-100 % of factor paths (costs and borrowing 3.4-11 % a year). A year of crisis or
@@ -471,14 +475,14 @@ by migration with gates and audit rules, migrated in every local database (rule 
   hundreds of times faster, the MLP ensemble twice, TSMixer the same, the autoencoder slower (a month of 1,500 stocks
   is too small for a GPU) - it stays on the CPU. GPU and CPU predictions agree (correlation 1.000000; FinBERT within
   5e-7).
-* 2026-11-08 - P9 loaded and assessed (notebook 6.10). `eqr load-sec-text`: 829,161 filings listed, 47,540 annual
+* 2026-11-08 - P9 loaded and assessed (notebook 5.10). `eqr load-sec-text`: 829,161 filings listed, 47,540 annual
   reports landed and measured (3,013 companies); loads hit two EDGAR facts made code - a combined report is one
   filing under two CIKs (fetched and landed once, measured for both companies), and Azure drops hour-long sessions
   (a landing chunk is retried). Results: 11 of 33 text features are discoveries at a 10 % false-discovery rate, but
-  with the 45 features of 6.2 controlled for only the count of acquisition-or-disposal 8-Ks (item 2.01) keeps an
+  with the 45 features of 5.2 controlled for only the count of acquisition-or-disposal 8-Ks (item 2.01) keeps an
   effect (double ML t -3.58): such companies trailed the rest by 0.36 % a month (t -3.91), in both halves. Lazy
   Prices does not repeat (quintile spreads |t| < 0.9); the whole report's tone does nothing (IC t +0.07); most text
-  discoveries repeat balance-sheet strength, profitability or size. Caution: no asset-growth feature in 6.2. The
+  discoveries repeat balance-sheet strength, profitability or size. Caution: no asset-growth feature in 5.2. The
   strategy candidates are unchanged; adding the event count would be a new trial, tested before the hold-out.
 * 2026-11-08 - Azure's free monthly compute ran out during the loads (error 42119): the database is paused until
   2026-12-01, the owner's choice (no hurry). Pending then: the FinBERT write, `eqr checks` / `eqr audit`, the data
@@ -488,18 +492,16 @@ by migration with gates and audit rules, migrated in every local database (rule 
   section 7 (schema `book`, `eqr rebalance` / `veto` / `approve`, paper before live); not built - B0-B3 wait for the
   owner's review and for Azure (the migration), paper starts after the hold-out is opened.
 * 2026-11-13 - the owner chose not to wait for Azure: `equity_research_local` was rebuilt from the vendors (US and
-  London, two days of LSEG allowance), the 10-K text loaded with FinBERT (notebook 1.3, new), and notebooks 6.2 and
-  6.10 rerun on it. 6.2: the same two discoveries (share-count change t -3.87, ROCE t +2.89), numbers moved by
-  thousandths. 6.10: twelve text discoveries, still only the acquisition-or-disposal 8-K count survives the controls
+  London, two days of LSEG allowance), the 10-K text loaded with FinBERT (notebook 1.3, new), and notebooks 5.2 and
+  5.10 rerun on it. 5.2: the same two discoveries (share-count change t -3.87, ROCE t +2.89), numbers moved by
+  thousandths. 5.10: twelve text discoveries, still only the acquisition-or-disposal 8-K count survives the controls
   (double ML t -3.51); FinBERT's tone points the expected way but is no discovery (IC +0.0057, t +1.60). The local
-  registry and artifact store start afresh: 6.1 and 6.3-6.9, 6.11 still to rerun on the rebuilt data.
+  registry and artifact store start afresh: 5.1 and 5.3-5.9, 5.11 still to rerun on the rebuilt data.
 * 2026-11-14 - the repository restructured into `research_core` (shared), `equity_research` and an empty
   `fixed_income_research`; notebooks moved to `notebooks/equity/`. Nothing in a strategy or a result changed.
-  **Numbers in this log above this entry are the old ones**: this plan's notebooks were 6.1-6.11 and are now
-  5.1-5.11 (`notebooks/equity/5_machine_learning/`); the model-choice study's notebooks 5.1-5.3 (`5_analysis`)
-  and its modules `model_choice*.py` were removed (their runs stay in the registry, families
-  `ml_model_choice*`); the strategies are now 3.1 long-only, 3.2 extra signals, 3.3 learned value (was 3.4),
-  3.4 long-short (was 3.1); section 4 is 4.1 dashboard, 4.2 risk model, 4.3 screen. This plan's modules are in
+  This plan's notebooks took their numbers of today, 5.1-5.11 (`notebooks/equity/5_machine_learning/`); the
+  model-choice study's three notebooks (`5_analysis`) and its modules `model_choice*.py` were removed; section 4 is
+  4.1 dashboard, 4.2 risk model, 4.3 screen. This plan's modules are in
   `equity_research/ml/`, except `labels`, `evaluation` and `validation` (`research_core/analytics/signals/`),
   `allocation` (`research_core/engine/`) and the artifact store (`research_core/data/artifact_store.py`, bound
   to the returns method in `equity_research/data/artifacts.py`). Compatibility rule 1 holds for signatures and
@@ -516,9 +518,9 @@ by migration with gates and audit rules, migrated in every local database (rule 
   5.5: the best deflated ratio 43 % (composite long-short mean-variance). 5.6: White's Reality Check p 0.116 (was
   0.049), boosting's IC decline significant (t -2.35). 5.8: NLinear +0.0121 (t 2.12), still below reversal.
   5.10: eleven text discoveries (restatements dropped); acquisition-or-disposal count still the only survivor
-  (t -3.50). 3.3: the learned score now trails SPTM (-0.5 % a year; it led by 0.4 % on 14 November). Each
+  (t -3.50). 3.7: the learned score now trails SPTM (-0.5 % a year; it led by 0.4 % on 14 November). Each
   notebook's findings were rewritten to its new outputs.
-* 2026-11-20 - a review of the strategy notebooks 3.1-3.6, implemented on branch `strategy_improvements`
+* 2026-11-20 - a review of the strategy notebooks (3.2-3.7), implemented on branch `strategy_improvements`
   (`docs/STRATEGY_REVIEW.md`). Two data errors fixed outright: LSEG's revision counts are a snapshot whatever
   `SDate` asks (99.6 % equal each listing's latest), so research reads only counts loaded within 31 days of their
   date and the loader asks no older month end; EBIT / EV is missing where EV <= 0. Everything else is a new setting
@@ -526,21 +528,36 @@ by migration with gates and audit rules, migrated in every local database (rule 
   `mix`, `within_sectors`, `construction="tilted"` (`research_core/engine/tilt.py`: benchmark plus Grinold-Kahn
   tilts on 4.2's risk model, beta-, sector- and size-neutral), `max_weight`, `benchmark` (own cap-weighted index),
   `drift_band`, `cost_multiplier`, `train_from`; factors `earnings_value`, `consensus_revisions` (4 months),
-  `ml_value_rank`. Notebooks 3.1-3.6 rerun; 3.7 (family `revised_lo`) specified and run once: **does not pass**
+  `ml_value_rank`. Notebooks 3.2-3.7 rerun; the index tilt, 3.1 (family `index_tilt`), specified and run once:
+  **does not pass**
   (S&P 1500 +0.41 % a year against its own index, t 0.73, negative at twice the costs; FTSE All-Share unchanged
-  +0.99 %, t 2.24). 3.4's rebuilt long-short book (`revised_ls`) does not pass (Sharpe 0.27 against 0.35). Without
+  +0.99 %, t 2.24). 3.6's rebuilt long-short book (`revised_ls`) does not pass (Sharpe 0.27 against 0.35). Without
   the counts' look-ahead QGARP returns 0.6 points a year less on both universes. The regression check now covers
-  `revised_lo` and `revised_ls`; its baseline is to be retaken once the branch is accepted. A third data fix
-  came from rerunning 3.6: the same configuration gave slightly different results (up to 0.007 points a year)
+  `index_tilt` and `revised_ls`; its baseline is to be retaken once the branch is accepted. A third data fix
+  came from rerunning 3.5: the same configuration gave slightly different results (up to 0.007 points a year)
   because LSEG back-filled some early actuals with one announcement time and `Estimates.actual` took whichever year
-  the cache returned last; the latest year now wins (stable sort, tested), and 3.5 and 3.6 were run again.
+  the cache returned last; the latest year now wins (stable sort, tested), and 3.4 and 3.5 were run again.
 * 2026-11-24 - QGARP's registry family renamed `qgarp` (modules `strategies/qgarp.py`, `qgarp_estimates.py`; rule
   set `gems-2026-11` filed under it). Its 46 runs in `quant_research_local` were moved with their config hashes
   recomputed: the same 14 configurations, so its trial count and deflated ratios are unchanged (rule 2 is about
   reusing a name, which this is not). The regression baseline is keyed by the family list, so it is to be retaken -
-  as it already was for `revised_lo` and `revised_ls`.
+  as it already was for `index_tilt` and `revised_ls`.
 * 2026-12-11 - a fixed income notebook fitted the H0A0 credit factors with P2 and P3's models, and `linear.py` and
   `boosting.py` were moved to `research_core/analytics/signals/` for it. Dropped on 2026-12-12 (the walk-forward
   wanted was the engine backtest, fixed income notebook 3.2) and the move undone: the equity modules are as they
-  were. Its registry families stay in `quant_research_local`: `credit_walk_forward` (18 trials, runs 415-570) and
+  were. Its registry families stayed in `quant_research_local` (deleted 2026-12-27): `credit_walk_forward` (18 trials, runs 415-570) and
   `credit_walk_forward_search` (120 trials, runs 295-552).
+* 2026-12-26 - folder 5's eleven notebooks rerun from a clean copy of the source and a restored backup (no data folder,
+  no vendor), on the data of 2026-12-24, and their findings updated. One conclusion changed: gradient boosting no
+  longer has the highest IC (+0.0253, against +0.0276 on 2026-11-17) but is level with the logistic regression
+  (+0.0253) and the composite (+0.0251). The rest stand: no strategy passes once the 44 tries are counted (best
+  deflated ratio 41 %, studentised Reality Check p 0.20). Their run numbers are those of that test database, since
+  dropped; the registry of `quant_research` does not hold them.
+* 2026-12-26 - this document renumbered to today's notebooks, and `regression.FAMILIES` (rule 5) cut to the families a
+  notebook still registers: `single_factor_ls`, `value_only_lo` and `revised_ls` went with their notebooks, and with
+  the registry emptied the check stopped at the first of them. The baseline is to be retaken before its next use.
+* 2026-12-27 - what folder 5's notebooks each repeated (the universe and window, the folds, the features, reading the
+  fitted models back) moved to `ml/study.py`, tested; their labels name today's notebooks. All eleven rerun on
+  `quant_research` (local) from an empty data folder, every model fitted again: each number equals the one saved on
+  2026-12-26, the neural networks' too. 5.11's first table now prints percentages, as it was meant to. The registry
+  holds these runs: 44 strategies (5.5), 27 linear and 51 boosted configurations, 4 networks.

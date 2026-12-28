@@ -5,6 +5,8 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+from pathlib import Path
+from typing import Annotated
 
 import keyring
 import typer
@@ -17,9 +19,10 @@ from equity_research.pipelines.load_estimates import load_estimates
 from equity_research.pipelines.load_estimates import probe as probe_estimates
 from equity_research.pipelines.load_financedatabase import load_financedatabase
 from equity_research.pipelines.load_lseg import START as LSEG_START
-from equity_research.pipelines.load_lseg import load_lseg, probe, probe_in, probe_uk
+from equity_research.pipelines.load_lseg import load_lseg
 from equity_research.pipelines.load_norgate import load_norgate
 from equity_research.pipelines.load_norgate import probe as probe_norgate
+from equity_research.pipelines.load_nse import load_nse
 from equity_research.pipelines.load_rules import load_rules
 from equity_research.pipelines.load_sec import load_sec
 from equity_research.pipelines.load_sec_text import load_sec_text
@@ -27,15 +30,16 @@ from equity_research.pipelines.load_simfin import load_simfin
 from equity_research.pipelines.load_simfin import probe as probe_simfin
 from equity_research.pipelines.load_tiingo import load_tiingo
 from equity_research.pipelines.load_tiingo import probe as probe_tiingo
+from equity_research.pipelines.probe_lseg import probe_in, probe_uk, probe_us
 from equity_research.pipelines.refresh import RETENTION, refresh
 from equity_research.pipelines.sources import describe_sources, probe_sources, run_sources
 from equity_research.quality.checks import CORE_CHECKS
 from research_core.data.db.copy import copy_database
 from research_core.data.db.engine import get_engine, make_engine
-from research_core.data.db.migrate import upgrade_to_latest
+from research_core.data.db.migrate import head_revision, open_or_create, require_latest, upgrade_to_latest
 from research_core.data.quality import run_checks
-from research_core.data.raw_store import prune
-from research_core.settings import KEYRING_SERVICE, REPO_ROOT, DatabaseSettings, get_settings
+from research_core.data.raw_store import prune, store_files
+from research_core.settings import KEYRING_SERVICE, DatabaseSettings, data_dir_of, get_settings
 
 app = typer.Typer(help="QuantResearch: the equity pipelines", no_args_is_help=True)
 
@@ -87,7 +91,7 @@ def load_lseg_command(
 @app.command("probe-lseg")
 def probe_lseg_command() -> None:
     """Ask LSEG one small question per dataset and check its answers read correctly (before a long load)."""
-    typer.echo(probe().to_string(index=False))
+    typer.echo(probe_us().to_string(index=False))
 
 
 @app.command("probe-lseg-uk")
@@ -160,6 +164,16 @@ def load_corrections_command(verbose: bool = False) -> None:
     """Write the repository's corporate-action corrections (events no vendor recorded) under vendor ``repository``."""
     _logging(verbose)
     typer.echo(json.dumps(load_corrections(get_engine()), indent=2, default=str))
+
+
+@app.command("load-nse")
+def load_nse_command(
+    fetch: bool = typer.Option(True, help="download what is new first; --no-fetch replays the files already landed"),
+    verbose: bool = False,
+) -> None:
+    """The Nifty 500's own history from NSE's files: land them, replay them into memberships (vendor ``nse``)."""
+    _logging(verbose)
+    typer.echo(json.dumps(load_nse(get_engine(), fetch=fetch), indent=2, default=str))
 
 
 @app.command("load-rules")
@@ -263,7 +277,9 @@ def probe_command() -> None:
 @app.command("sources")
 def sources_command() -> None:
     """Every data source: what it supplies, what it needs, whether this build runs it."""
-    typer.echo(describe_sources().to_string(index=False))
+    for row in describe_sources().to_dict("records"):
+        typer.echo(f"{row['source']}{'' if row['in this build'] else '  (not in this build)'}")
+        typer.echo(f"  supplies: {row['supplies']}\n  needs:    {row['needs']}\n")
 
 
 @app.command("audit")
@@ -280,18 +296,28 @@ def audit_command(all_rules: bool = False) -> None:
     typer.echo(f"{int((~findings['ok']).sum())} of {len(findings)} rules do not hold")
 
 
+@app.command("create-database")
+def create_database_command() -> None:
+    """Create the database the settings name (EQR_DB_NAME) and its tables; one that has them is only checked."""
+    db = get_settings().database
+    open_or_create(db)
+    typer.echo(f"{db.server}/{db.name} is ready, at migration {head_revision()}")
+
+
 @app.command("build")
 def build_command(verbose: bool = False) -> None:
     """Load every source from nothing (or continue an unfinished build) - see EQR_SOURCES."""
     _logging(verbose)
-    typer.echo(json.dumps(run_sources(get_engine(), "build"), indent=2, default=str))
+    typer.echo(json.dumps(run_sources(open_or_create(get_settings().database), "build"), indent=2, default=str))
 
 
 @app.command("refresh")
 def refresh_command(verbose: bool = False) -> None:
     """Bring everything up to date: every source, the quality gates, the cache, the raw-zone clean-up (daily)."""
     _logging(verbose)
-    typer.echo(json.dumps(refresh(get_engine()), indent=2, default=str))
+    engine = get_engine()
+    require_latest(engine)
+    typer.echo(json.dumps(refresh(engine), indent=2, default=str))
 
 
 @app.command("copy-database")
@@ -306,7 +332,7 @@ def copy_database_command(source_server: str, source_name: str, verbose: bool = 
     report = copy_database(
         make_engine(source_db),
         target,
-        source_raw=REPO_ROOT / "data" / source_name / "raw",
+        source_raw=data_dir_of(source_db) / "raw",
         target_raw=settings.raw_dir,
     )
     for t in report:
@@ -327,6 +353,17 @@ def prune_raw_command(dry_run: bool = False) -> None:
     typer.echo(f"{len(pruned)} files, {sum(p.bytes for p in pruned) / 1e6:,.1f} MB")
 
 
+@app.command("store-raw")
+def store_raw_command(verbose: bool = False) -> None:
+    """Put the raw files landed before the database kept them into it (all but the SEC's); run again, it continues."""
+    _logging(verbose)
+    done = store_files(get_engine())
+    typer.echo(f"{done.files:,} files stored ({done.bytes / 1e6:,.0f} MB), {done.already:,} there before")
+    if done.missing or done.changed:
+        typer.echo(f"not stored: {len(done.missing)} not in the raw zone, {len(done.changed)} not as landed")
+        raise typer.Exit(code=1)
+
+
 @app.command("sync-cache")
 def sync_cache(verbose: bool = False, rebuild: list[str] | None = None) -> None:
     """Pull new and changed rows into the local research cache.
@@ -334,7 +371,57 @@ def sync_cache(verbose: bool = False, rebuild: list[str] | None = None) -> None:
     ``--rebuild TABLE`` copies a table afresh - after a repair deleted rows (``--rebuild equity.financial_fact``).
     """
     _logging(verbose)
-    typer.echo(json.dumps(ResearchCache().sync(get_engine(), rebuild=tuple(rebuild or ())), indent=2))
+    engine = get_engine()
+    require_latest(engine)
+    typer.echo(json.dumps(ResearchCache().sync(engine, rebuild=tuple(rebuild or ())), indent=2))
+
+
+@app.command("quarterly-list")
+def quarterly_list_command(
+    *,
+    cash: Annotated[float, typer.Option(help="rupees in the account that are not invested")],
+    holdings: Annotated[
+        Path | None, typer.Option(help="CSV of what is held: ticker,shares (none: a new account)")
+    ] = None,
+    remove: Annotated[list[str] | None, typer.Option(help="take a name out: TICKER=reason (repeat for more)")] = None,
+    names: Annotated[int, typer.Option(help="how many names to hold")] = 20,
+    account: Annotated[str, typer.Option(help="resident or nri: whose charges")] = "resident",
+    on: Annotated[str | None, typer.Option(help="preview the list of another day, YYYY-MM-DD")] = None,
+    out: Annotated[Path | None, typer.Option(help="also save the list as a CSV (a new file)")] = None,
+) -> None:
+    """The quarter's India QGARP orders in whole shares: sell, keep, buy. Places no order, writes to no database.
+
+    Run `eqr refresh` first, after the quarter's last close. Reasons for --remove: pending_deal, restatement,
+    data_error, news_event, cannot_trade.
+    """
+    from equity_research.strategies import quarterly_list as ql  # noqa: PLC0415 - loads the strategies, slowly
+
+    if account not in ql.ACCOUNTS:
+        raise typer.BadParameter(f"choose from {', '.join(ql.ACCOUNTS)}", param_hint="--account")
+    if out is not None and out.exists():
+        raise typer.BadParameter(
+            f"{out} exists: a list is a record, so give the new one its own name", param_hint="--out"
+        )
+    removed = dict(r.partition("=")[::2] for r in remove or [])
+    try:
+        made = ql.quarterly_list(
+            ResearchCache(),
+            cash=cash,
+            holdings=ql.read_holdings(holdings) if holdings else None,
+            names=names,
+            account=account,
+            removed=removed,
+            on=on,
+        )
+    except (ql.NotReadyError, ValueError, FileNotFoundError) as stopped:
+        typer.echo(f"No list: {stopped}", err=True)
+        raise typer.Exit(code=1) from stopped
+    typer.echo(ql.describe(made))
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        table = made.orders.assign(signal=made.signal.date(), priced=made.priced.date(), preview=made.preview)
+        table.to_csv(out, index=False)
+        typer.echo(f"Saved to {out}")
 
 
 if __name__ == "__main__":

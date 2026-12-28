@@ -4,7 +4,7 @@
     table = comparison_table(results)            # one row per strategy and market, against the market's own index
     grid = table.pivot(index="strategy", columns="market", values="information_ratio")
     later = comparison_table(run_across(cache, engine, holdout=True), since=HOLDOUT_START)  # the hold-out alone
-    run = run_config(cache, engine, full_configs("India")["3.6 QGARP"])  # one strategy, 2004-2026, nothing held back
+    run = run_config(cache, engine, full_configs("India")["3.5 QGARP"])  # one strategy, 2004-2026, nothing held back
 
 The strategies were designed on the S&P 1500. London and India test them on data they were not shaped on, so nothing
 is changed for a market: a change would be a new trial, registered and counted. Every run covers the notebooks'
@@ -12,7 +12,7 @@ window (2004-2024, with the hold-out shut), in the market's own currency, agains
 benchmark: SPTM, the FTSE All-Share total return and the Nifty 500 total return. The hold-out (2025 on) is then
 looked at once: the same books carried on to :data:`HOLDOUT_END`, measured from :data:`HOLDOUT_START` alone.
 The per-market notebooks (``us/``, ``uk/``, ``india/``) run each strategy over one window to :data:`FULL_END`, with
-nothing held back (:func:`full_configs`).
+nothing held back (:func:`full_configs`); India's run it on NSE's own Nifty 500 too (``"India (NSE)"``).
 
 Steps: :func:`headline_configs` builds each strategy's config in a market; :func:`run_config` runs it with its own
 runner and registers it (rerunning a registered config adds a row but no trial); :func:`comparison_table` reads each
@@ -26,7 +26,6 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 from typing import Any, Protocol
 
-import numpy as np
 import pandas as pd
 from sqlalchemy.engine import Engine
 
@@ -34,18 +33,27 @@ from equity_research.data.cache import ResearchCache
 from equity_research.strategies.factor_strategy import StrategyConfig, run_strategy
 from equity_research.strategies.garp import GarpConfig, run_garp
 from equity_research.strategies.qgarp import QGARP_WEIGHTS, QgarpConfig, run_qgarp
-from research_core.analytics.performance.metrics import active_performance, monthly_pair, performance
+from research_core.analytics.performance.metrics import active_performance, active_t, performance
 from research_core.engine.backtest import BacktestResult
 
 AnyConfig = StrategyConfig | GarpConfig | QgarpConfig
 
 #: Each market's broad universe, the one its strategies are compared in.
 MARKETS: dict[str, str] = {"US": "SP1500", "UK": "FTSEAS", "India": "IN500"}
+#: Every universe a market's notebooks run in: :data:`MARKETS`, and "India (NSE)" - India again, with the membership
+#: NSE Indices published for the Nifty 500 (``eqr load-nse``) in place of our rule's India 500. The same shares and
+#: prices with another list of members, so the two Indias tell how much the strategies owe to the rule. It is not
+#: one of the compared markets: the comparison's tests were written for three.
+UNIVERSES: dict[str, str] = {**MARKETS, "India (NSE)": "NIFTY500"}
+#: What each market's notebooks print: its currency's symbol, and the name of the total-return benchmark its
+#: strategies are measured against (:func:`benchmark_name` knows the exceptions).
+SYMBOLS: dict[str, str] = {"US": "$", "UK": "£", "India": "₹"}
+BENCHMARKS: dict[str, str] = {"US": "SPTM", "UK": "FTSE All-Share TR", "India": "Nifty 500 TR"}
 #: S&P's GARP rules take 150 names, then 75, from the S&P 500. In the other markets they run on the broad universe,
 #: which is about as large (the FTSE All-Share ~600 operating companies, the India 500): in a 100-name index they
 #: would pick almost every name.
-GARP_UNIVERSES: dict[str, str] = {"US": "SP500", "UK": "FTSEAS", "India": "IN500"}
-#: The notebooks' window, with the hold-out (2025 on) shut in every market, even for 3.5 and 3.6, whose own runs
+GARP_UNIVERSES: dict[str, str] = {"US": "SP500", "UK": "FTSEAS", "India": "IN500", "India (NSE)": "NIFTY500"}
+#: The notebooks' window, with the hold-out (2025 on) shut in every market, even for 3.4 and 3.5, whose own runs
 #: opened it in the US.
 START, END = "2004-01-01", "2024-12-31"
 #: The hold-out, opened once at the owner's request (2026-12-23), after the 2004-2024 comparison was specified: from
@@ -57,19 +65,19 @@ HOLDOUT_START, HOLDOUT_END = "2025-01-01", "2026-12-22"
 #: here. A date, not "today", so a rerun is the same configuration and not another trial; until the year's last day
 #: is loaded the runs end at each market's last price.
 FULL_END = "2026-12-31"
-#: Where notebook 3.3's learned value starts training: the database's first year, in every market.
+#: Where notebook 3.7's learned value starts training: the database's first year, in every market.
 TRAIN = "2000-01-01"
 
 FIVE = (("value", 1.0), ("quality", 1.0), ("momentum", 1.0), ("low_vol", 1.0), ("issuance", 1.0))
 FOUR = FIVE[:4]
-#: Notebook 3.7's signals.
-REVISED = (("quality", 1.0), ("issuance", 1.0), ("earnings_value", 1.0), ("consensus_revisions", 1.0))
-#: The QGARP rule set the production limits come from (notebook 3.6).
+#: The index tilt's signals (notebook 3.1).
+TILT = (("quality", 1.0), ("issuance", 1.0), ("earnings_value", 1.0), ("consensus_revisions", 1.0))
+#: The QGARP rule set the production limits come from (notebook 3.5).
 QGARP_RULES = "gems-2026-11"
 
 
-def _second_version(universe: str) -> StrategyConfig:
-    """Notebook 3.1's second version, over the window that 3.2 and 3.3 start it from."""
+def _multi_factor(universe: str) -> StrategyConfig:
+    """Notebook 3.2: the second version of the multi-factor book, the one 3.3 and 3.7 build on."""
     return StrategyConfig(
         family="multi_factor_lo",
         universe=universe,
@@ -85,18 +93,18 @@ def _second_version(universe: str) -> StrategyConfig:
 
 
 def _surprise(universe: str) -> StrategyConfig:
-    """Notebook 3.2's best candidate: the second version with earnings surprise added."""
-    return replace(_second_version(universe), factors=(*FIVE, ("earnings_surprise", 1.0)))
+    """Notebook 3.3: the multi-factor book with earnings surprise added, the best of the signals tried."""
+    return replace(_multi_factor(universe), factors=(*FIVE, ("earnings_surprise", 1.0)))
 
 
 def _learned(universe: str) -> StrategyConfig:
-    """Notebook 3.3: the second version with the learned value score in place of value."""
+    """Notebook 3.7: the multi-factor book with the learned value score in place of value."""
     learned = tuple(("ml_value", w) if name == "value" else (name, w) for name, w in FIVE)
-    return replace(_second_version(universe), factors=learned, train_from=TRAIN)
+    return replace(_multi_factor(universe), factors=learned, train_from=TRAIN)
 
 
 def _long_short(universe: str) -> StrategyConfig:
-    """Notebook 3.4's four-factor long-short book, beta-neutral."""
+    """Notebook 3.6's four-factor long-short book, beta-neutral."""
     return StrategyConfig(
         family="multi_factor_ls",
         universe=universe,
@@ -111,7 +119,7 @@ def _long_short(universe: str) -> StrategyConfig:
 
 
 def _qgarp(universe: str) -> QgarpConfig:
-    """Notebook 3.6: production's weights and limits, the revisions ranked the right way round."""
+    """Notebook 3.5: production's weights and limits, the revisions ranked the right way round."""
     return QgarpConfig(
         universe=universe,
         start=START,
@@ -122,14 +130,14 @@ def _qgarp(universe: str) -> QgarpConfig:
     )
 
 
-def _revised(universe: str) -> StrategyConfig:
-    """Notebook 3.7's specification, fixed before it first ran."""
+def _index_tilt(universe: str) -> StrategyConfig:
+    """Notebook 3.1: the index, leaning towards the better scores; a specification fixed before it first ran."""
     return StrategyConfig(
-        family="revised_lo",
+        family="index_tilt",
         universe=universe,
         start=START,
         end=END,
-        factors=REVISED,
+        factors=TILT,
         long_only=True,
         beta_neutral=False,
         mix="standardised",
@@ -145,14 +153,14 @@ def _revised(universe: str) -> StrategyConfig:
 
 #: The strategies, by name, in the notebooks' order: each builds its config for a universe.
 STRATEGIES: dict[str, Callable[[str], AnyConfig]] = {
-    "3.1 multi-factor long-only": _second_version,
-    "3.2 + earnings surprise": _surprise,
-    "3.3 learned value": _learned,
-    "3.4 long-short": _long_short,
-    "3.6 QGARP": _qgarp,
-    "3.7 revised long-only": _revised,
+    "3.1 index tilt": _index_tilt,
+    "3.2 multi-factor": _multi_factor,
+    "3.3 multi-factor + earnings surprise": _surprise,
+    "3.5 QGARP": _qgarp,
+    "3.6 long-short": _long_short,
+    "3.7 multi-factor + learned value": _learned,
 }
-GARP = "3.5 GARP rules"
+GARP = "3.4 GARP"
 #: The signals the compared strategies rank by, whose coverage of each market's members :func:`signal_coverage`
 #: measures: a signal LSEG answers thinly in one market leaves that market's books ranked by the others alone.
 COVERED = (
@@ -167,21 +175,28 @@ COVERED = (
 )
 #: Long-short books where short selling is not open to an investor (India lends hardly any shares): shown as the
 #: spread the factors earned, not as a book anyone could hold.
-NOT_INVESTABLE = {("3.4 long-short", "India")}
+NOT_INVESTABLE = {("3.6 long-short", "India"), ("3.6 long-short", "India (NSE)")}
 
 
 def headline_configs(market: str) -> dict[str, AnyConfig]:
-    """Each strategy's config in ``market`` (a key of :data:`MARKETS`), in the notebooks' order."""
-    universe = MARKETS[market]
+    """Each strategy's config in ``market`` (a key of :data:`UNIVERSES`), in the notebooks' order."""
+    universe = UNIVERSES[market]
     out = {name: build(universe) for name, build in STRATEGIES.items()}
-    # the S&P 500's own benchmark is its level without dividends, hence SPY (as notebook 3.5); elsewhere the
+    # the S&P 500's own benchmark is its level without dividends, hence SPY (as notebook 3.4); elsewhere the
     # universe's own total-return level
     garp = GarpConfig(
         universe=GARP_UNIVERSES[market], start=START, end=END, benchmark="SPY" if market == "US" else None
     )
     names = list(out)
-    names.insert(names.index("3.6 QGARP"), GARP)
+    names.insert(names.index("3.5 QGARP"), GARP)
     return {name: (garp if name == GARP else out[name]) for name in names}
+
+
+def benchmark_name(config: AnyConfig, market: str) -> str:
+    """What ``config`` is measured against in ``market``, as a notebook prints it: the market's, or the config's own."""
+    if config.benchmark is None:
+        return BENCHMARKS[market]
+    return "the cap-weighted universe" if config.benchmark == "cap_weighted" else config.benchmark
 
 
 class ComparedRun(Protocol):
@@ -304,11 +319,6 @@ def comparison_table(results: Mapping[tuple[str, str], ComparedRun], since: str 
     for (strategy, market), run in results.items():
         net = run.backtest.net.dropna()
         net = net if start is None else net[net.index >= start]
-        diff = pd.Series(dtype=float)
-        if run.benchmark is not None:
-            pair = monthly_pair(net, run.benchmark)
-            diff = pair["r"] - pair["b"]
-        sd = float(diff.std()) if len(diff) > 1 else float("nan")
         first, names = _held(run.book if start is None else run.book[run.book.index >= start])
         years = len(net) / 252 if len(net) else float("nan")
         costs = run.backtest.costs if start is None else run.backtest.costs[run.backtest.costs.index >= start]
@@ -317,7 +327,7 @@ def comparison_table(results: Mapping[tuple[str, str], ComparedRun], since: str 
                 "strategy": strategy,
                 "market": market,
                 **_measures(run, start, net),
-                "active_t": float(diff.mean() / sd * np.sqrt(len(diff))) if sd > 0 else float("nan"),
+                "active_t": float("nan") if run.benchmark is None else active_t(net, run.benchmark),
                 "costs": float(costs.sum() / years) if years else float("nan"),
                 "names": names,
                 "first_held": first,

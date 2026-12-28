@@ -41,7 +41,7 @@ IDENTIFIER_KEY = ["id_type", "value", "valid_from", "entity_type", "market"]
 OPEN_START = pd.Timestamp("1900-01-01")
 #: The US exchanges (ISO 10383): where the tickers of the US-only vendors (SEC, Norgate, SimFin, FinanceDatabase,
 #: Tiingo) trade.
-US_MARKETS = frozenset({"XNYS", "XNAS", "XASE", "ARCX", "BATS"})
+US_MARKETS = frozenset({"XNYS", "XNAS", "XASE", "ARCX", "BATS", "TXSE"})
 #: Exchange -> the market its tickers are unique in: a country's exchanges share one set of tickers. A ticker of a
 #: listing on another exchange (or none recorded) is unique only with ``''``, as codes the same everywhere are.
 TICKER_MARKETS = {**dict.fromkeys(US_MARKETS, "US"), "XLON": "GB", "XNSE": "IN", "XBOM": "IN"}
@@ -300,8 +300,8 @@ def listings_on(markets: Collection[str]) -> sa.ColumnElement[bool]:
     """``core.listing`` rows a ticker of ``markets`` can name: on one of them, or on a market not recorded.
 
     A ticker names a share only within its market - London's ``AAL`` is Anglo American, Nasdaq's American Airlines.
-    A listing whose market is unknown (LSEG's ``.TXS`` suffix has no code yet) stays matchable, as before markets
-    were checked; one known to trade elsewhere never is.
+    A listing whose market is unknown stays matchable, as before markets were checked; one known to trade elsewhere
+    never is.
     """
     t = schema.listing
     return sa.or_(t.c.exchange_mic.in_(sorted(markets)), t.c.exchange_mic.is_(None))

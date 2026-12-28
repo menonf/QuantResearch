@@ -20,15 +20,13 @@ import sqlalchemy as sa
 from sqlalchemy.engine import Engine
 
 from equity_research.data import schema
+from equity_research.ingest.vendors.sec.client import SecClient
 from equity_research.pipelines.load_benchmarks import load_benchmarks
 from equity_research.pipelines.load_corrections import load_corrections
 from equity_research.pipelines.load_estimates import load_estimates, refresh_estimates
 from equity_research.pipelines.load_estimates import probe as probe_estimates
 from equity_research.pipelines.load_financedatabase import load_financedatabase
 from equity_research.pipelines.load_lseg import MARKETS, load_lseg, market_rics, refresh_steps
-from equity_research.pipelines.load_lseg import probe as probe_lseg
-from equity_research.pipelines.load_lseg import probe_in as probe_lseg_in
-from equity_research.pipelines.load_lseg import probe_uk as probe_lseg_uk
 from equity_research.pipelines.load_norgate import load_norgate
 from equity_research.pipelines.load_norgate import probe as probe_norgate
 from equity_research.pipelines.load_rules import load_rules
@@ -37,8 +35,10 @@ from equity_research.pipelines.load_simfin import load_simfin
 from equity_research.pipelines.load_simfin import probe as probe_simfin
 from equity_research.pipelines.load_tiingo import load_tiingo
 from equity_research.pipelines.load_tiingo import probe as probe_tiingo
+from equity_research.pipelines.probe_lseg import probe_in, probe_uk, probe_us
 from equity_research.preferences import vendor_preferences
 from research_core.data.db.schema import vendor_id
+from research_core.settings import api_key
 
 Mode = Literal["build", "refresh"]
 PRICE_OVERLAP_DAYS = 10  # a refresh asks again for the last days: vendors correct recent prices
@@ -59,6 +59,8 @@ class Source:
     needs: str = "nothing (public files)"
     #: questions with known answers, asked before a long load: ``[check, ok, detail...]``; None for public files
     probe: Callable[[], pd.DataFrame] | None = None
+    #: raises when a setting it needs is missing on this computer; asked of every source before the first one runs
+    ready: Callable[[], object] | None = None
 
 
 def price_since(engine: Engine, vendor: str, market: str | None = None) -> dt.date | None:
@@ -104,8 +106,8 @@ SOURCES: dict[str, Source] = {
         "index members, listings and codes, sectors, daily prices, dividends and splits, share counts, statements",
         build=load_lseg,
         refresh=lambda engine: load_lseg(engine, since=price_since(engine, "refinitiv", "US")),
-        needs="LSEG Workspace running and signed in; up to 10,000 requests a day (a full build takes ~7,400)",
-        probe=probe_lseg,
+        needs="LSEG Workspace running and signed in; up to 10,000 requests a day (a full build takes ~7,900)",
+        probe=probe_us,
     ),
     "refinitiv_uk": Source(
         "refinitiv",
@@ -113,8 +115,8 @@ SOURCES: dict[str, Source] = {
         "counts, half-yearly statements as first reported in pounds",
         build=lambda engine: load_lseg(engine, market="UK"),
         refresh=lambda engine: load_lseg(engine, market="UK", since=price_since(engine, "refinitiv", "UK")),
-        needs="LSEG Workspace running; ~4,000 requests from nothing (resumable), a few hundred a day after",
-        probe=probe_lseg_uk,
+        needs="LSEG Workspace running; ~3,600 requests from nothing (resumable), a few hundred a day after",
+        probe=probe_uk,
     ),
     "refinitiv_in": Source(
         "refinitiv",
@@ -123,17 +125,17 @@ SOURCES: dict[str, Source] = {
         "250, derived by rule",
         build=lambda engine: load_lseg(engine, market="IN"),
         refresh=_refresh_india,
-        needs="LSEG Workspace running; ~7,400 requests from nothing (resumable), ~200 a day after and ~650 on the "
+        needs="LSEG Workspace running; ~9,000 requests from nothing (resumable), ~200 a day after and ~650 on the "
         "first refresh after each month end",
-        probe=probe_lseg_in,
+        probe=probe_in,
     ),
     "estimates": Source(
         "refinitiv",
         "analysts' estimates (I/B/E/S): monthly consensus history, reported actuals, revision counts",
         build=load_estimates,
         refresh=refresh_estimates,  # asks only once a new month end has passed
-        needs="LSEG Workspace running; after refinitiv (its listings and splits); ~3,200 requests from nothing, "
-        "~400 on the first refresh after each month end",
+        needs="LSEG Workspace running; after refinitiv (its listings and splits); ~400 requests from nothing, "
+        "and as many on the first refresh after each month end",
         probe=probe_estimates,
     ),
     "estimates_uk": Source(
@@ -152,7 +154,7 @@ SOURCES: dict[str, Source] = {
     ),
     "yahoo": Source(
         "yahoo",
-        "benchmark index levels and funds (^GSPC, SPY, RSP, ^SPXEW, SPTM, ^SP400, ^SP600)",
+        "benchmark index levels and funds (^GSPC, SPY, RSP, ^SPXEW, SPTM, SPGP, ^SP400, ^SP600)",
         build=load_benchmarks,
         refresh=load_benchmarks,
     ),
@@ -177,6 +179,7 @@ SOURCES: dict[str, Source] = {
         refresh=load_tiingo,  # it continues from each listing's newest bar either way
         needs="an API key (`eqr set-key tiingo`); a free account allows few requests an hour - runs resume",
         probe=probe_tiingo,
+        ready=lambda: api_key("tiingo"),
     ),
     "simfin": Source(
         "simfin",
@@ -185,6 +188,7 @@ SOURCES: dict[str, Source] = {
         refresh=lambda engine: load_simfin(engine, max_age_days=SIMFIN_MAX_AGE_DAYS),
         needs="an API key (`eqr set-key simfin`); run after sec (its figures are checked against the SEC's)",
         probe=probe_simfin,
+        ready=lambda: api_key("simfin"),
     ),
     "repository": Source(
         "repository",
@@ -200,6 +204,7 @@ SOURCES: dict[str, Source] = {
         build=lambda engine: load_sec(engine, max_age_days=SEC_BUILD_MAX_AGE_DAYS),
         refresh=lambda engine: load_sec(engine, max_age_days=SEC_REFRESH_MAX_AGE_DAYS),
         needs="a contact for the SEC (EQR_SEC_USER_AGENT or keyring sec_user_agent: name and e-mail)",
+        ready=SecClient,  # it refuses to start without the contact
     ),
 }
 
@@ -233,11 +238,19 @@ def probe_sources(names: tuple[str, ...] | None = None) -> pd.DataFrame:
 
 
 def run_sources(engine: Engine, mode: Mode, names: tuple[str, ...] | None = None) -> dict[str, dict[str, Any]]:
-    """Run each source's ``mode`` load in order; ``{vendor: its report}``."""
-    out = {}
-    for name in names or vendor_preferences().sources:
+    """Run each source's ``mode`` load in order; ``{vendor: its report}``.
+
+    A setting one of them lacks stops the run before the first request: the SEC comes last, and its missing contact
+    used to be found only after LSEG had been asked for everything.
+    """
+    chosen = names or vendor_preferences().sources
+    for name in chosen:
         if name not in SOURCES:
             raise KeyError(f"no source {name!r}; known: {sorted(SOURCES)}")
+        if (ready := SOURCES[name].ready) is not None:
+            ready()
+    out = {}
+    for name in chosen:
         source = SOURCES[name]
         out[name] = source.build(engine) if mode == "build" else source.refresh(engine)
     return out

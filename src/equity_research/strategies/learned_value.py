@@ -180,8 +180,8 @@ STEADY_SEEDS = (11, 23, 37, 53, 71)
 def steady_model() -> Any:
     """Shallow, regularised trees, five fits averaged: a model that small changes to its inputs do not upend.
 
-    The book's depth-10 trees on raw returns moved 3.3's results by two points a year between reruns of nearly the
-    same data. Here each fit has depth 3, at least 200 company-dates a leaf, an L2 penalty, a slower learning rate,
+    The book's depth-10 trees on raw returns moved the strategy's results by two points a year between reruns of nearly
+    the same data. Here each fit has depth 3, at least 200 company-dates a leaf, an L2 penalty, a slower learning rate,
     and 80 % of the ratios at each split; five seeds are averaged. The target it is meant for is a rank
     (:func:`rank_target`), so outliers do not steer it.
     """

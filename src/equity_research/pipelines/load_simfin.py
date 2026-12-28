@@ -35,6 +35,7 @@ from equity_research.ingest.classification import record as record_classificatio
 from equity_research.ingest.vendors.simfin import VENDOR
 from equity_research.ingest.vendors.simfin import normalize as norm
 from equity_research.ingest.vendors.simfin.client import DATASETS, SimFinClient
+from equity_research.pipelines.probes import check
 from research_core.data import ops
 from research_core.data.db import schema as core_schema
 from research_core.data.db.schema import vendor_id
@@ -228,13 +229,6 @@ def probe(client: SimFinClient | None = None) -> pd.DataFrame:
     """
     rows: list[dict[str, Any]] = []
 
-    def check(name: str, run: Any) -> None:
-        try:
-            ok, detail = run()
-        except Exception as exc:
-            ok, detail = False, f"{type(exc).__name__}: {exc}"[:300]
-        rows.append({"check": name, "ok": bool(ok), "detail": str(detail)[:300]})
-
     try:
         c = client or SimFinClient()
     except Exception as exc:
@@ -266,10 +260,10 @@ def probe(client: SimFinClient | None = None) -> pd.DataFrame:
             lag = pd.to_datetime(t["Restated Date"]) - pd.to_datetime(t["Publish Date"])
             return True, f"{(lag > pd.Timedelta(days=30)).mean():.0%} dated more than 30 days after first publication"
 
-        check("companies file", lambda: fetch("companies"))
-        check("companies carry CIK / ISIN", codes)
-        check("quarterly income statements", lambda: fetch("income_quarterly"))
-        check("AAPL quarterly revenue, cost positive", apple)
-        check("restated dates", restated)
-        check("banks' statements in this plan", lambda: fetch("income_banks_quarterly"))
+        check(rows, "companies file", lambda: fetch("companies"))
+        check(rows, "companies carry CIK / ISIN", codes)
+        check(rows, "quarterly income statements", lambda: fetch("income_quarterly"))
+        check(rows, "AAPL quarterly revenue, cost positive", apple)
+        check(rows, "restated dates", restated)
+        check(rows, "banks' statements in this plan", lambda: fetch("income_banks_quarterly"))
     return pd.DataFrame(rows)

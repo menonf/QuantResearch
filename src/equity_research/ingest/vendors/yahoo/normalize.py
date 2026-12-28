@@ -69,7 +69,7 @@ def parse_chart(body: bytes | str) -> tuple[pd.DataFrame, pd.DataFrame]:
         },
         columns=ACTION_COLUMNS,
     )
-    actions = pd.concat([splits, dividends], ignore_index=True) if raw_splits or raw_divs else splits
+    actions = pd.concat([f for f in (splits, dividends) if len(f)] or [splits], ignore_index=True)
 
     stamps = r.get("timestamp") or []
     quote = (r.get("indicators", {}).get("quote") or [{}])[0]

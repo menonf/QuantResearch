@@ -14,6 +14,7 @@ from fixed_income_research.pipelines.load_ice import load_ice, reload_ice
 from fixed_income_research.pipelines.load_index_levels import load_index_levels
 from fixed_income_research.quality.checks import BOND_CHECKS
 from research_core.data.db.engine import get_engine
+from research_core.data.db.migrate import require_latest
 from research_core.data.quality import run_checks
 
 app = typer.Typer(help="QuantResearch: the fixed income pipelines", no_args_is_help=True)
@@ -59,4 +60,6 @@ def checks_command() -> None:
 @app.command("sync-cache")
 def sync_cache() -> None:
     """Refresh your local fixed income research cache."""
-    typer.echo(json.dumps(ResearchCache().sync(get_engine()), indent=2))
+    engine = get_engine()
+    require_latest(engine)
+    typer.echo(json.dumps(ResearchCache().sync(engine), indent=2))

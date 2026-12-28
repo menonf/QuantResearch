@@ -82,3 +82,36 @@ def test_sources_run_in_the_preferred_order(monkeypatch: pytest.MonkeyPatch) -> 
     assert ran == [("norgate", "refresh"), ("sec", "refresh")]
     with pytest.raises(KeyError, match="no source 'nobody'"):
         src.run_sources(cast(Engine, None), "build", ("nobody",))
+
+
+def test_a_missing_setting_stops_a_run_before_the_first_source_asks_anything(monkeypatch: pytest.MonkeyPatch) -> None:
+    from equity_research.pipelines import sources as src  # noqa: PLC0415
+
+    ran: list[str] = []
+
+    def no_contact() -> None:
+        raise RuntimeError("set EQR_SEC_USER_AGENT")
+
+    def load(engine: Engine) -> dict[str, Any]:
+        ran.append("asked")
+        return {}
+
+    fake = {
+        "refinitiv": src.Source("refinitiv", "", build=load, refresh=load),
+        "sec": src.Source("sec", "", build=load, refresh=load, ready=no_contact),
+    }
+    monkeypatch.setattr(src, "SOURCES", fake)
+    with pytest.raises(RuntimeError, match="EQR_SEC_USER_AGENT"):
+        src.run_sources(cast(Engine, None), "refresh", ("refinitiv", "sec"))
+    assert ran == []
+
+
+def test_the_sec_source_says_at_once_that_it_has_no_contact(monkeypatch: pytest.MonkeyPatch) -> None:
+    from equity_research.ingest.vendors.sec import client  # noqa: PLC0415
+    from equity_research.pipelines.sources import SOURCES  # noqa: PLC0415
+
+    monkeypatch.setattr(client, "get_settings", type("S", (), {"sec_user_agent": None}))
+    ready = SOURCES["sec"].ready
+    assert ready is not None
+    with pytest.raises(RuntimeError, match=r"EQR_SEC_USER_AGENT.*\.env"):
+        ready()

@@ -33,17 +33,15 @@ from equity_research.data.cache import ResearchCache
 from equity_research.data.universe import load_universe_data
 from equity_research.strategies.runs import load_run, rerun
 
-#: The registry families of the existing strategy notebooks (3.1-3.7) and the factor dashboard (4.1).
+#: The registry families the strategy notebooks (3.1-3.7) and the factor dashboard (4.1) register: each needs a run
+#: in the registry, so those notebooks are run before a baseline is taken.
 FAMILIES = (
-    "single_factor_ls",
     "multi_factor_ls",
     "multi_factor_lo",
-    "value_only_lo",
     "garp_sp500",
     "qgarp",
     "sp500_factor_dashboard",
-    "revised_lo",  # notebook 3.7's specification (its latest run is the FTSE All-Share's)
-    "revised_ls",  # notebook 3.4's rebuilt long-short book
+    "index_tilt",
 )
 #: The metrics kept for each strategy.
 KEYS = ("cagr", "vol", "sharpe", "max_drawdown", "turnover", "active_return", "tracking_error", "information_ratio")

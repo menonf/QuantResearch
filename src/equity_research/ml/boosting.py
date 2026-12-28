@@ -27,6 +27,7 @@ before any result:
 from __future__ import annotations
 
 import math
+import warnings
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -222,7 +223,9 @@ def optuna_search(
     The search space: leaves 2-64, least rows a leaf 100-3,000, learning rate 0.005-0.1 (all on log scales), trees
     100-800, row and feature fractions 0.3-1, the L2 penalty 0.001-100 (log). Seeded, so a rerun repeats it.
     """
-    import optuna  # noqa: PLC0415 - the optional ml group
+    with warnings.catch_warnings():  # its progress bar asks for ipywidgets, which nothing here shows
+        warnings.filterwarnings("ignore", message="IProgress not found")
+        import optuna  # noqa: PLC0415 - the optional ml group
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
 

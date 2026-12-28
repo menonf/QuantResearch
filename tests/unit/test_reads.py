@@ -114,6 +114,32 @@ def test_the_shared_reads_return_what_every_research_loader_needs(tmp_path: Path
     assert counts["shares"].tolist() == [1000.0]  # outstanding only, never the float
 
 
+def test_rows_come_in_one_order_however_the_cache_was_filled(tmp_path: Path) -> None:
+    # a cache built at once and one synced in parts hold the same rows in other files: research must not see that
+    days = pd.to_datetime(["2024-03-14", "2024-03-14", "2024-03-14"])
+    paid = pd.DataFrame(
+        {
+            "listing_id": [10] * 3,
+            "vendor_id": [1] * 3,
+            "action_type": ["cash_dividend", "special_dividend", "split"],
+            "ex_date": days,
+            "amount": [0.41, 0.1, None],
+            "ratio": [None, None, 2.0],
+            "currency": ["GBP", "GBP", None],
+        }
+    )
+    answers = []
+    for name, parts in (("at_once", [paid]), ("in_parts", [paid.iloc[[2]], paid.iloc[[1]], paid.iloc[[0]]])):
+        (tmp_path / name).mkdir()
+        cache = _cache(tmp_path / name)
+        folder = tmp_path / name / "equity.corporate_action"
+        for i, part in enumerate(parts):
+            part.to_parquet(folder / f"part-{i + 1}.parquet")
+        answers.append(corporate_actions(cache, [10]))
+    assert len(answers[0]) == 3
+    pd.testing.assert_frame_equal(answers[0], answers[1])
+
+
 def test_a_pound_universe_keeps_its_pound_accounts(tmp_path: Path) -> None:
     # the QGARP inputs once read accounts without the universe's currency: every pound fact was left out
     facts = financial_facts(_cache(tmp_path), pd.Series([1]), ("sec",))

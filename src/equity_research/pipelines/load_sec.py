@@ -36,7 +36,7 @@ from equity_research.ingest.vendors.sec.client import (
 )
 from research_core.data import ops
 from research_core.data.db.schema import vendor_id
-from research_core.data.db.upsert import UpsertResult, upsert
+from research_core.data.db.upsert import UpsertResult, stacked, upsert
 from research_core.data.identity import US_MARKETS, add_identifiers, merge_issuers
 from research_core.data.raw_store import Batch, land_file, mark, recent_batch
 from research_core.settings import get_settings
@@ -268,7 +268,7 @@ def load_facts(engine: Engine, links: pd.DataFrame, bulk: Batch) -> dict[str, An
                     filings_total += upsert(
                         conn,
                         schema.filing,
-                        pd.concat(filing_rows, ignore_index=True),
+                        stacked(filing_rows),
                         key=["issuer_id", "vendor_id", "filing_ref"],
                         batch_id=bulk.batch_id,
                     )

@@ -17,6 +17,7 @@ def test_ric_spellings() -> None:
     assert rics.ticker("AAPL.OQ") == "AAPL" and rics.ticker("BAC.N^I98") == "BAC" and rics.ticker("BRKb.N") == "BRK.B"
     assert rics.share_class("BRKb.N") == "B" and rics.share_class("AAPL.OQ") is None
     assert rics.exchange_mic("AAPL.OQ") == "XNAS" and rics.exchange_mic(".SPX") is None
+    assert rics.exchange_mic("DDS.TXS") == "TXSE" and rics.ticker("DDS.TXS") == "DDS"
     assert rics.exchange_mic("AAL.L") == "XLON" and rics.exchange_mic("RDSa.L^A22") == "XLON"
     assert rics.is_retired("BAC.N^I98") and not rics.is_retired("BAC.N")
     assert rics.is_non_equity("ES", "ESc1") and not rics.is_non_equity("ES", "ES.N")  # Eversource stays
@@ -196,6 +197,56 @@ def test_rics_that_name_one_security_are_one_share_line() -> None:
     assert not rics.is_ric("2037062") and rics.is_ric(".SPX")
 
 
+def test_a_share_that_left_is_found_by_the_ric_it_had() -> None:
+    held = pd.DataFrame(
+        [
+            ("AES.N", 1, "2026-11-15"),
+            ("VAL.N", 2, "2026-11-15"),
+            ("VAL.N^F17", 3, "2026-11-15"),
+            ("SUPN.OQ", 4, "2026-11-15"),
+            ("SUPN.OQ^K26", 5, "2026-11-15"),
+            ("MKTX.OQ", 6, "2026-11-15"),
+            ("MKTX.OQ^L26", 7, "2026-12-23"),
+            ("SMCI.OQ", 8, "2026-11-15"),
+            ("SMCI.OQ^H18", 8, "2026-11-15"),
+            ("KTIN.NS", 9, "2026-11-15"),
+            ("KTIN.NS^L26", 9, "2026-12-01"),
+        ],
+        columns=["ric", "listing_id", "stored"],
+    )
+    ours = ["SUPN.OQ", "SUPN.OQ^K26", "SMCI.OQ", "SMCI.OQ^H18", "VAL.N^F17", "KTIN.NS", "KTIN.NS^L26"]
+    # nothing left: Supernus retired beside Indivior, which took its ticker; Super Micro and KTIN trade on; Valspar
+    # had Valaris's ticker before it
+    assert norm.just_retired([*ours, "AES.N", "VAL.N", "MKTX.OQ"], held) == {}
+    gone = norm.just_retired([*ours, "AES.N^L26", "VAL.N^L26", "MKTX.OQ^L26", "NEW.N^L26", "OLD.N^A05"], held)
+    # MarketAxess was loaded a second time under its retired RIC; NEW was never ours
+    assert gone == {"AES.N": "AES.N^L26", "VAL.N": "VAL.N^L26", "MKTX.OQ": "MKTX.OQ^L26"}
+    # Indivior leaves in its turn: its own code, not Supernus's
+    left = norm.just_retired(["SUPN.OQ^K26", "SUPN.OQ^A27"], held)
+    assert left == {"SUPN.OQ": "SUPN.OQ^A27"}
+    # a RIC that passed to another company since: the share we hold is the first that retired
+    passed = norm.just_retired(["AES.N", "AES.N^L26", "AES.N^B27"], held)
+    assert passed == {"AES.N": "AES.N^L26"}
+
+
+def test_a_share_that_changes_exchange_is_known_by_its_isin() -> None:
+    held = {"GM.N": 1, "IP.N": 2, "TWO.N": 3, "BUD.N^F08": 4}
+    isins = {"US37": 1, "US46": 2, "US99": 3, "US03": 4, "IE00": 9}  # CRH's: the London listing holds it
+    attrs = pd.DataFrame(
+        [
+            ("GM.OQ", "US37"),  # General Motors: New York's code is named no more
+            ("IP.N", "US46"),
+            ("IP.OQ", "US46"),  # named by both codes: one share line, made elsewhere
+            ("CRH.N", "IE00"),
+            ("BUD.OQ", "US03"),  # the share we hold under it left the market
+            ("GONE.N^L26", "US99"),
+            ("NEW.N", None),
+        ],
+        columns=["ric", "isin"],
+    )
+    assert norm.moved_shares(attrs, held, isins) == {"GM.OQ": 1}
+
+
 def test_a_new_ric_changes_only_its_own_bucket() -> None:
     rics_now = [f"R{i}.N" for i in range(400)]
     before = buckets(rics_now, 10)
@@ -226,7 +277,7 @@ def test_the_probe_reports_every_dataset_and_stops_at_the_limit() -> None:
     from typing import cast  # noqa: PLC0415
 
     from equity_research.ingest.vendors.refinitiv.client import LsegClient, ThrottledError  # noqa: PLC0415
-    from equity_research.pipelines.load_lseg import probe  # noqa: PLC0415
+    from equity_research.pipelines.probe_lseg import probe_us  # noqa: PLC0415
 
     class Limited:
         calls = 0
@@ -243,7 +294,7 @@ def test_the_probe_reports_every_dataset_and_stops_at_the_limit() -> None:
         def allowance(self) -> dict[str, int] | None:
             return None  # a Workspace that does not say
 
-    report = probe(cast(LsegClient, Limited()))
+    report = probe_us(cast(LsegClient, Limited()))
     assert report["dataset"].tolist()[0] == "index members"
     assert len(report) == 13 and not report["ok"].any()  # 12 datasets, then the allowance left
     assert report["detail"].str.contains("not tried").sum() == 10  # after the limit, nothing more is asked
@@ -254,7 +305,7 @@ def test_the_uk_probe_reports_a_broken_expectation_and_stops_at_the_limit() -> N
     from typing import cast  # noqa: PLC0415
 
     from equity_research.ingest.vendors.refinitiv.client import LsegClient, ThrottledError  # noqa: PLC0415
-    from equity_research.pipelines.load_lseg import probe_uk  # noqa: PLC0415
+    from equity_research.pipelines.probe_lseg import probe_uk  # noqa: PLC0415
 
     class InDollars:
         """Answers the official closes, then prices in dollars; past four calls, LSEG's limit."""
@@ -288,7 +339,7 @@ def test_the_india_probe_checks_facts_not_rows_and_stops_at_the_limit() -> None:
     from typing import cast  # noqa: PLC0415
 
     from equity_research.ingest.vendors.refinitiv.client import LsegClient, ThrottledError  # noqa: PLC0415
-    from equity_research.pipelines.load_lseg import probe_in  # noqa: PLC0415
+    from equity_research.pipelines.probe_lseg import probe_in  # noqa: PLC0415
 
     class FewShares:
         """A screen of three ordinary shares; a search that finds HDFC; past three requests, LSEG's limit."""
@@ -728,6 +779,28 @@ def test_share_lines_follow_every_isin_a_ric_ever_had() -> None:
     assert missing(dated.loc["INE021A01018", "valid_from"])  # a line's first ISIN holds from the start
     assert dated.loc["INE021A01026", "valid_from"] == pd.Timestamp("2013-07-29")
     assert "INE999X01019" in dated.index  # OLD's own: undated, as LSEG gives no history for it
+    # split since the history was asked (Bosch, December 2026): today's ISIN is there too, without a day
+    split = norm.dated_isins(attrs.replace("INE021A01026", "INE021A01034"), history).set_index("value")
+    assert missing(split.loc["INE021A01034", "valid_from"]) and len(split) == len(dated) + 1
+
+
+def test_two_live_rics_are_two_shares_though_one_once_had_the_others_isin() -> None:
+    attrs = pd.DataFrame(
+        {"ric": ["NATI.NS", "PROO.NS", "OLD.NS^B12"], "isin": ["INE166R01015", "INE004A01022", "INE166R01007"]}
+    )
+    # LSEG's own answer for National Standard: Protean's ISIN of today, in 2014; OLD is its line before a split
+    history = pd.DataFrame(
+        {
+            "ric": ["NATI.NS", "NATI.NS", "NATI.NS", "PROO.NS"],
+            "isin": ["INE166R01007", "INE004A01022", "INE166R01015", "INE004A01022"],
+            "valid_from": pd.to_datetime(["2010-01-01", "2014-06-26", "2015-02-10", "2023-11-10"]),
+            "valid_to": pd.to_datetime(pd.Series(["2014-06-26", "2015-02-10", None, None], dtype="object")),
+        }
+    )
+    own = norm.own_isins(attrs, history)
+    assert own["isin"].tolist() == ["INE166R01007", "INE166R01015", "INE004A01022"]
+    key = norm.isin_groups(attrs, own)
+    assert key["NATI.NS"] == key["OLD.NS^B12"] != key["PROO.NS"]
 
 
 def test_isin_history_dates_each_isin_until_the_next() -> None:

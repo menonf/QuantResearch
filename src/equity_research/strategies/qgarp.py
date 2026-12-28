@@ -195,6 +195,14 @@ COMPOSITES = [
     "pct_rank_qgarp",
 ]
 
+#: The composites QGARP weighs that need a company's accounts: its revisions alone cannot rank it.
+ACCOUNT_COMPOSITES = (
+    "pct_rank_value_composite",
+    "pct_rank_growth_composite",
+    "pct_rank_quality_alpha",
+    "pct_rank_quality_defensive",
+)
+
 #: The library's factors not built yet, with the data each needs (none is guessed from something else).
 NOT_YET_BUILT: dict[str, str] = {
     "sales_revisions_1_mth": "revenue revision counts (only EPS revision counts are loaded)",
@@ -1219,7 +1227,7 @@ REVISIONS_1_MTH = "zscore_earnings_revisions_1_mth"
 #: survivorship-free stand-in for :data:`REVISIONS_1_MTH` in backtests - never for a screen of today's companies.
 CONSENSUS_REVISIONS_1_MTH = "zscore_consensus_revisions_1_mth"
 #: The 4-month consensus revisions (months weighted 0.4 / 0.3 / 0.2 / 0.1), ours too: the 1-month one replaces 70 % of
-#: its top fifth each month, the 4-month one far less, and both are true histories (notebook 3.6's triage: t +2.7 on
+#: its top fifth each month, the 4-month one far less, and both are true histories (notebook 3.5's triage: t +2.7 on
 #: the S&P 1500 for the 1-month). Ranked higher-is-better always - it is no stand-in for anything of the original's.
 CONSENSUS_REVISIONS_4_MTH = "zscore_consensus_revisions_4_mth"
 #: QGARP's inputs and weights: the original's.
@@ -1421,17 +1429,20 @@ def qgarp_weights(weights: QgarpWeights) -> tuple[tuple[str, float], ...]:
     return tuple((name, float(given[name])) for name in QGARP_INPUTS if given.get(name, 0.0) > 0)
 
 
-def qgarp(
+def weighted_ranks(
     comp: pd.DataFrame,
     dates: pd.Series,
     *,
     weights: QgarpWeights = QGARP_WEIGHTS,
     fix_revisions_direction: bool = False,
 ) -> pd.Series:
-    """``pct_rank_qgarp``: 1 = best.
+    """QGARP before it is cut into percentiles: the weighted sum of the inputs' ranks, lower = better.
+
+    :func:`qgarp` ranks this in whole percents, so in a universe of 500 about five names share each value. A fifth of
+    the universe does not care which of the five comes first; a book of twenty names does, and orders by this.
 
     Each input is re-ranked so 1 = best - a percentile rank ascending (1 = best already), a z-score (higher = better)
-    descending - a missing rank counts as 50.5, and the weighted sum is ranked again. As coded, the 1-month revisions
+    descending - and a missing rank counts as 50.5. As coded, the 1-month revisions
     z-score is ranked ascending too, which rewards the worst revisions; ``fix_revisions_direction`` ranks it descending
     like the other z-scores (a correction to the original). The consensus revisions, which stand in for those
     revisions in a backtest, are ranked the same way, so a variant changes only where the revisions come from.
@@ -1449,7 +1460,19 @@ def qgarp(
             ascending = False
         ranked = pd.Series(_pct_rank(df, name, [_DD], ascending=ascending), index=comp.index)
         total += weight * ranked.fillna(50.5)
-    df["qgarp"] = -total
+    return total
+
+
+def qgarp(
+    comp: pd.DataFrame,
+    dates: pd.Series,
+    *,
+    weights: QgarpWeights = QGARP_WEIGHTS,
+    fix_revisions_direction: bool = False,
+) -> pd.Series:
+    """``pct_rank_qgarp``: 1 = best. The percentile rank of :func:`weighted_ranks`, in whole percents as coded."""
+    total = weighted_ranks(comp, dates, weights=weights, fix_revisions_direction=fix_revisions_direction)
+    df = pd.DataFrame({_DD: dates, "qgarp": -total})
     return pd.Series(_pct_rank(df, "qgarp", [_DD]), index=comp.index, name="pct_rank_qgarp")
 
 
@@ -1481,23 +1504,15 @@ def score_panel(comp: pd.DataFrame, name: str) -> pd.DataFrame:
     return -wide if name.startswith("pct_rank_") else wide
 
 
-def factor_panels(table: pd.DataFrame, names: Sequence[str]) -> dict[str, pd.DataFrame]:
-    """``{factor: date x listing_id}`` of ``table``'s columns ``names``: what a triage of each factor alone takes.
+def with_accounts(comp: pd.DataFrame) -> pd.DataFrame:
+    """``date x listing_id``: whether a member has any of the :data:`ACCOUNT_COMPOSITES`.
 
-    A factor keeps its own sign; a composite's percentile rank is negated, so higher is better. A factor with no value
-    at all (one whose data is not loaded) is left out.
+    QGARP counts a missing composite as the middle, so members with none all share the middle score. A book of the
+    best fifth never meets them; a cut of the whole ranking does (India before 2007: four members in ten), and must
+    leave them out - tied, they all fall in one fifth and empty its neighbours.
     """
-    out = {}
-    for name in names:
-        if name in table.columns and table[name].notna().any():
-            out[name] = (
-                score_panel(table, name)
-                if name in COMPOSITES
-                else table.pivot(  # noqa: PD010 - one row each
-                    index=_DD, columns="listing_id", values=name
-                )
-            )
-    return out
+    known = comp[[_DD, "listing_id"]].assign(known=comp[list(ACCOUNT_COMPOSITES)].notna().any(axis=1))
+    return known.pivot(index=_DD, columns="listing_id", values="known").eq(True)  # noqa: PD010 - one row each
 
 
 def coverage_over_time(table: pd.DataFrame, names: Sequence[str]) -> pd.DataFrame:

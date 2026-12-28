@@ -8,8 +8,8 @@ A check measures one number with SQL and compares it with a warning and a failur
 
 from __future__ import annotations
 
-from equity_research.ingest.reference import IN_RULE
-from research_core.data.quality import Check
+from equity_research.ingest.reference import IN_RULE, NSE_INDEX, NSE_SIZE
+from research_core.data.quality import NEVER, Check
 
 #: India's exchanges, as an SQL list
 IN_EXCHANGES = "'XNSE', 'XBOM'"
@@ -159,6 +159,91 @@ stale AS (
 )
 """
 
+#: An Indian share line keeps one live code: a renamed one's old code is retired (``^`` and its month). Two live ones on
+#: a listing are two companies LSEG's ISIN history confuses (National Standard under Protean eGov until 2026-12-27:
+#: each refresh wrote the prices of whichever was asked last).
+_IN_TWO_CODES = """
+WITH joined AS (
+    SELECT i.entity_id AS listing_id, MIN(i.value) AS one_code, MAX(i.value) AS another
+    FROM core.identifier i JOIN core.listing l ON l.listing_id = i.entity_id
+    WHERE i.entity_type = 'listing' AND i.id_type = 'RIC' AND i.value NOT LIKE '%^%' AND l.exchange_mic = 'XNSE'
+    GROUP BY i.entity_id HAVING COUNT(DISTINCT i.value) > 1
+)
+"""
+
+#: What an order would need right and a load can leave wrong: a share trading today has one RIC and one ISIN in use, an
+#: exchange, and the currency of its last price.
+_WRONG_FACTS = """
+WITH live AS (
+    SELECT l.listing_id, l.name, l.exchange_mic, l.currency FROM core.listing l
+    WHERE l.instrument_type IN ('equity', 'fund') AND l.delisted_on IS NULL
+      AND EXISTS (SELECT 1 FROM core.identifier i WHERE i.entity_type = 'listing' AND i.entity_id = l.listing_id
+                  AND i.id_type = 'RIC' AND CHARINDEX('^', i.value) = 0)
+),
+wrong AS (
+    SELECT v.listing_id, v.name, CONCAT('two ', i.id_type, 's') COLLATE DATABASE_DEFAULT AS fault,
+           (MIN(i.value) + ', ' + MAX(i.value)) COLLATE DATABASE_DEFAULT AS found
+    FROM live v JOIN core.identifier i ON i.entity_type = 'listing' AND i.entity_id = v.listing_id
+    WHERE i.id_type IN ('RIC', 'ISIN') AND i.valid_to IS NULL AND CHARINDEX('^', i.value) = 0
+    GROUP BY v.listing_id, v.name, i.id_type HAVING COUNT(DISTINCT i.value) > 1
+    UNION ALL SELECT listing_id, name, 'no exchange', NULL FROM live WHERE exchange_mic IS NULL
+    UNION ALL SELECT v.listing_id, v.name, 'not the currency of its last price', CONCAT(v.currency, ', ', p.currency)
+    FROM live v
+    CROSS APPLY (SELECT TOP 1 b.currency FROM equity.price_bar b WHERE b.listing_id = v.listing_id
+                 AND b.vendor_id = 1 ORDER BY b.trade_date DESC) p
+    WHERE COALESCE(v.currency, '') <> COALESCE(p.currency, '')
+)
+"""
+
+#: Companies with accounts and no share: the share was given another company, and with it lost these accounts.
+_ACCOUNTS_APART = (
+    "SELECT c.issuer_id FROM core.issuer c WHERE EXISTS (SELECT 1 FROM equity.financial_fact f "
+    "WHERE f.issuer_id = c.issuer_id) AND NOT EXISTS (SELECT 1 FROM core.listing l WHERE l.issuer_id = c.issuer_id)"
+)
+
+#: LSEG respells a RIC when its share leaves the market (``AES.N`` -> ``AES.N^L26``). Where the new spelling is another
+#: listing than the one that held the RIC when it was stored, one share is recorded twice: the index memberships are on
+#: the new listing, the prices on the old (26 US and London shares until 2026-12-27). The spelling's letter is the month
+#: (A = January), its digits the year; one retired before the RIC was stored, or stored beside it, is another share.
+_RETIRED_APART = """
+WITH codes AS (
+    SELECT entity_id AS listing_id, value, loaded_at FROM core.identifier
+    WHERE entity_type = 'listing' AND id_type = 'RIC'
+),
+ended AS (
+    SELECT listing_id, value, loaded_at, LEFT(value, CHARINDEX('^', value + '^') - 1) AS live,
+           EOMONTH(TRY_CONVERT(DATE, CONCAT(CASE WHEN RIGHT(value, 2) < '70' THEN '20' ELSE '19' END, RIGHT(value, 2),
+                   RIGHT(CONCAT('0', ASCII(UPPER(SUBSTRING(value, CHARINDEX('^', value) + 1, 1))) - 64), 2), '01'), 112)
+           ) AS month_end
+    FROM codes WHERE value LIKE '%^[A-La-l][0-9][0-9]'
+),
+apart AS (
+    SELECT c.listing_id, c.value AS code, e.listing_id AS retired_listing, e.value AS retired_code
+    FROM ended e JOIN codes c ON c.value = e.live AND c.listing_id <> e.listing_id
+    WHERE e.month_end >= CAST(c.loaded_at AS DATE) AND CAST(e.loaded_at AS DATE) > CAST(c.loaded_at AS DATE)
+)
+"""
+
+#: ``cut_short``: index members whose stored prices begin where a refresh began. A refresh asks for a few weeks by
+#: ``get_data`` (its description names an ``SDate``), a build and a joiner's first load for whole histories (``start``):
+#: a first bar a refresh wrote within days of the day it asked from is not where the share's prices begin, but where we
+#: began to ask. Until 2026-12-27 every share that joined a US or London index after the build was loaded so (19 by
+#: then), without the year of prices momentum needs; the next refresh asks for what is missing.
+CUT_SHORT = """
+WITH members AS (SELECT DISTINCT listing_id FROM equity.index_membership WHERE end_date IS NULL),
+firsts AS (
+    SELECT m.listing_id, MIN(b.trade_date) AS first_bar
+    FROM members m JOIN equity.price_bar b ON b.listing_id = m.listing_id GROUP BY m.listing_id
+),
+cut_short AS (
+    SELECT DISTINCT f.listing_id, f.first_bar
+    FROM firsts f JOIN equity.price_bar b ON b.listing_id = f.listing_id AND b.trade_date = f.first_bar
+    JOIN ingest.batch i ON i.batch_id = b.batch_id
+    WHERE i.source LIKE 'lseg:prices:%"SDate": "%' AND f.first_bar <= DATEADD(
+        day, 5, TRY_CONVERT(DATE, SUBSTRING(i.source, CHARINDEX('"SDate": "', i.source) + 10, 10)))
+)
+"""
+
 #: India's shares trade within daily price bands (2 % to 20 %; shares with derivatives have none, but seldom move
 #: further): a day an Indian share moved by more than a quarter either way, that no split or spin-off explains, is a
 #: missed bonus issue far more often than a real move. A 1:1 bonus halves the price - within the 2.5x of the jumps
@@ -185,13 +270,15 @@ moves AS (SELECT * FROM m WHERE move > 1.25 OR move < 0.75)
 """
 #: India's derived indices hold their sizes (``reference.IN_RULE``: 100 / 150 / 250) on the first of every month from
 #: 2002 (LSEG's NSE history begins in 2000, and the rule needs half a year of prices), or from their first month if
-#: later (a trial's): a month a segment is more than
-#: 2 % off means prices or counts are missing for shares the rule would have taken (``assign_segments`` fills each
-#: segment to its size wherever enough shares are eligible).
+#: later (a trial's): a month a segment is more than 2 % off means prices or counts are missing for shares the rule
+#: would have taken (``assign_segments`` fills each segment to its size wherever enough shares are eligible). The Nifty
+#: 500 as we hold it (``reference.NSE_SIZE``) too, once ``eqr load-nse`` has run: a month more than 2 % short has
+#: members we hold no listing for (January - September 2002: 469-484 held, the rest companies LSEG lacks, gone by
+#: 2003; research starts in 2004).
 _IN_SIZES = (
     """
 WITH sizes(code, size) AS (SELECT * FROM (VALUES """
-    + ", ".join(f"('{code}', {size})" for code, size in IN_RULE.segments)
+    + ", ".join(f"('{code}', {size})" for code, size in (*IN_RULE.segments, (NSE_INDEX, NSE_SIZE)))
     + """) v(code, size)),
 spells AS (
     SELECT s.code, s.size, m.listing_id, m.start_date, m.end_date FROM equity.index_membership m
@@ -217,6 +304,9 @@ counted AS (
     SELECT s.code, s.size, m.d, (SELECT COUNT(*) FROM spells p WHERE p.code = s.code AND p.start_date <= m.d
                                  AND (p.end_date IS NULL OR p.end_date > m.d)) AS members
     FROM sizes s CROSS JOIN months m
+    WHERE s.code <> '"""
+    + NSE_INDEX
+    + """' OR EXISTS (SELECT 1 FROM spells p WHERE p.code = s.code)  -- the Nifty 500 once NSE's files are loaded
 ),
 missized AS (SELECT * FROM counted WHERE ABS(members - size) > 0.02 * size)
 """
@@ -246,19 +336,24 @@ WITH overlaps AS (
      AND a.start_date < b.start_date AND COALESCE(a.end_date, '9999-12-31') > b.start_date
 )
 """
-#: A market's indices never share a member (S&P 500 / 400 / 600, FTSE 100 / 250 / SmallCap): a listing in two at once
-#: is a replay's inferred date left standing (``ingest.membership.disjoint`` settles them on the next universe replay).
+#: A universe's indices never share a member (S&P 500 / 400 / 600, FTSE 100 / 250 / SmallCap, India's 100 / 150 / 250,
+#: the Nifty 500's tiers): a listing in two at once is a replay's inferred date left standing
+#: (``ingest.membership.disjoint`` settles them on the next universe replay). Two universes may share members (India's
+#: 500 and the Nifty 500 are two views of one market).
 _IN_TWO_INDICES = """
 WITH spells AS (
-    SELECT m.index_id, m.listing_id, m.vendor_id, m.start_date, m.end_date, d.country
-    FROM equity.index_membership m JOIN equity.index_definition d ON d.index_id = m.index_id
+    SELECT m.index_id, m.listing_id, m.vendor_id, m.start_date, m.end_date
+    FROM equity.index_membership m
+),
+together AS (
+    SELECT DISTINCT a.index_id AS one, b.index_id AS other FROM equity.universe_component a
+    JOIN equity.universe_component b ON b.universe_id = a.universe_id AND a.index_id < b.index_id
 ),
 twice AS (
     SELECT a.listing_id, a.vendor_id, a.index_id, a.start_date, a.end_date, b.index_id AS other_index_id,
            b.start_date AS other_start, b.end_date AS other_end
-    FROM spells a JOIN spells b
-      ON a.listing_id = b.listing_id AND a.vendor_id = b.vendor_id AND a.country = b.country
-     AND a.index_id < b.index_id
+    FROM spells a JOIN together t ON t.one = a.index_id JOIN spells b
+      ON a.listing_id = b.listing_id AND a.vendor_id = b.vendor_id AND b.index_id = t.other
      AND a.start_date < COALESCE(b.end_date, '9999-12-31') AND b.start_date < COALESCE(a.end_date, '9999-12-31')
 )
 """
@@ -287,7 +382,7 @@ CORE_CHECKS: tuple[Check, ...] = (
         "unexplained_price_jumps",
         _JUMPS + "SELECT CAST(COUNT(*) AS FLOAT) FROM jumps",
         warn=0,
-        fail=1e9,  # some moves are real (a bankruptcy, a buyout): each one is looked at, none stops a load
+        fail=NEVER,  # some moves are real (a bankruptcy, a buyout): each one is looked at, none stops a load
         higher_is_better=False,
         describe="days a share moved 2.5x or more that no split or spin-off explains",
         examples=_JUMPS + "SELECT TOP 50 j.*, l.name FROM jumps j JOIN core.listing l ON l.listing_id = j.listing_id "
@@ -297,7 +392,7 @@ CORE_CHECKS: tuple[Check, ...] = (
         "suspect_halvings",
         _SUSPECT_HALVINGS + "SELECT CAST(COUNT(*) AS FLOAT) FROM suspect",
         warn=0,
-        fail=1e9,  # some are real (a collapse with new shares issued): each one is looked at, none stops a load
+        fail=NEVER,  # some are real (a collapse with new shares issued): each one is looked at, none stops a load
         higher_is_better=False,
         describe="days a member's price halved, unexplained, as a new share line began or its share count doubled",
         examples=_SUSPECT_HALVINGS + "SELECT TOP 50 s.*, l.name FROM suspect s "
@@ -307,7 +402,7 @@ CORE_CHECKS: tuple[Check, ...] = (
         "members_after_last_price",
         _MEMBERS_AFTER_LAST_PRICE + "SELECT CAST(COUNT(*) AS FLOAT) FROM stale",
         warn=0,
-        fail=1e9,
+        fail=NEVER,
         higher_is_better=False,
         describe="membership spells that go on more than 45 days after the listing's last price (a missed leaver)",
         examples=_MEMBERS_AFTER_LAST_PRICE
@@ -318,9 +413,20 @@ CORE_CHECKS: tuple[Check, ...] = (
         "equity_listings_without_issuer",
         "SELECT CAST(COUNT(*) AS FLOAT) FROM core.listing WHERE instrument_type = 'equity' AND issuer_id IS NULL",
         warn=0,
-        fail=1e9,
+        fail=NEVER,
         higher_is_better=False,
         describe="equity listings no company is attached to",
+    ),
+    Check(
+        "accounts_without_a_share",
+        f"SELECT CAST(COUNT(*) AS FLOAT) FROM ({_ACCOUNTS_APART}) a",
+        warn=0,
+        fail=NEVER,
+        higher_is_better=False,
+        describe="companies with accounts and no share: a refresh gave the share another company, and the backtests "
+        "no longer see these accounts",
+        examples=f"SELECT TOP 50 i.issuer_id, i.name, i.loaded_at FROM ({_ACCOUNTS_APART}) a "
+        "JOIN core.issuer i ON i.issuer_id = a.issuer_id ORDER BY i.issuer_id",
     ),
     Check(
         "facts_published_before_period_end",
@@ -347,9 +453,9 @@ CORE_CHECKS: tuple[Check, ...] = (
         "members_of_two_indices",
         _IN_TWO_INDICES + "SELECT CAST(COUNT(*) AS FLOAT) FROM twice",
         warn=0,
-        fail=1e9,  # the next universe replay settles them; until then each is looked at
+        fail=NEVER,  # the next universe replay settles them; until then each is looked at
         higher_is_better=False,
-        describe="spells of one listing in two of a market's indices at once (they never share a member)",
+        describe="spells of one listing in two of a universe's indices at once (they never share a member)",
         examples=_IN_TWO_INDICES + "SELECT TOP 50 t.*, l.name FROM twice t "
         "JOIN core.listing l ON l.listing_id = t.listing_id ORDER BY t.start_date",
     ),
@@ -357,7 +463,7 @@ CORE_CHECKS: tuple[Check, ...] = (
         "members_before_first_trade",
         _BEFORE_FIRST_TRADE + "SELECT CAST(COUNT(*) AS FLOAT) FROM early",
         warn=0,
-        fail=1e9,  # the next universe replay clips them; until then each is looked at
+        fail=NEVER,  # the next universe replay clips them; until then each is looked at
         higher_is_better=False,
         describe="membership spells starting over a week before the listing's first price (a join the vendor missed)",
         examples=_BEFORE_FIRST_TRADE + "SELECT TOP 50 e.*, l.name FROM early e "
@@ -368,7 +474,7 @@ CORE_CHECKS: tuple[Check, ...] = (
         "SELECT CAST(COUNT(*) AS FLOAT) FROM equity.price_bar WHERE high < low "
         "OR [close] > high * 1.0001 OR [close] < low * 0.9999",
         warn=0,
-        fail=1e9,
+        fail=NEVER,
         higher_is_better=False,
         describe="daily bars whose close lies outside their own high / low (a vendor mixing two days)",
     ),
@@ -377,7 +483,7 @@ CORE_CHECKS: tuple[Check, ...] = (
         "SELECT "
         + " + ".join(f"(SELECT CAST(COUNT(*) AS FLOAT) FROM {t} WHERE batch_id IS NULL)" for t in PROVENANCED),
         warn=0,
-        fail=1e9,
+        fail=NEVER,
         higher_is_better=False,
         describe="canonical rows that do not name the raw batch they came from",
     ),
@@ -394,10 +500,14 @@ CORE_CHECKS: tuple[Check, ...] = (
     ),
     Check(
         "annual_reports_without_text_measures",
-        """SELECT COALESCE(CAST(SUM(CASE WHEN m.batch_id IS NULL THEN 1 ELSE 0 END) AS FLOAT) / NULLIF(COUNT(*), 0), 0)
-           FROM ingest.batch b
-           LEFT JOIN (SELECT DISTINCT batch_id FROM equity.text_measure) m ON m.batch_id = b.batch_id
-           WHERE b.dataset = 'annual_report'""",
+        # by document (its address), not by batch: the SEC's site adds a script line of its own to a page, another each
+        # time, so a report downloaded again (its file was gone) is a second batch - its measures stay under the first
+        """SELECT COALESCE(CAST(SUM(1 - measured) AS FLOAT) / NULLIF(COUNT(*), 0), 0)
+           FROM (SELECT b.source, MAX(CASE WHEN m.batch_id IS NULL THEN 0 ELSE 1 END) AS measured
+                 FROM ingest.batch b
+                 LEFT JOIN (SELECT DISTINCT batch_id FROM equity.text_measure) m ON m.batch_id = b.batch_id
+                 WHERE b.dataset = 'annual_report'
+                 GROUP BY b.source) d""",
         warn=0.01,
         fail=0.10,
         higher_is_better=False,
@@ -407,7 +517,7 @@ CORE_CHECKS: tuple[Check, ...] = (
         "in_unexplained_moves",
         _IN_MOVES + "SELECT CAST(COUNT(*) AS FLOAT) FROM moves",
         warn=0,
-        fail=1e9,  # some are real (a fraud's collapse, a share with derivatives): each is looked at, none stops a load
+        fail=NEVER,  # some are real (a fraud's collapse, a share with derivatives): each is looked at
         higher_is_better=False,
         describe="days an Indian share moved more than 25 % that no split or spin-off explains (a missed bonus)",
         examples=_IN_MOVES
@@ -415,12 +525,55 @@ CORE_CHECKS: tuple[Check, ...] = (
         "ORDER BY ABS(LOG(v.move)) DESC",
     ),
     Check(
+        "retired_shares_recorded_twice",
+        _RETIRED_APART + "SELECT CAST(COUNT(*) AS FLOAT) FROM apart",
+        warn=0,
+        fail=NEVER,
+        higher_is_better=False,
+        describe="shares that left the market whose retired code is a second listing: the backtests lose their history",
+        examples=_RETIRED_APART
+        + "SELECT TOP 50 a.*, l.name FROM apart a JOIN core.listing l ON l.listing_id = a.listing_id "
+        "ORDER BY a.listing_id",
+    ),
+    Check(
+        "joiners_without_history",
+        CUT_SHORT + "SELECT CAST(COUNT(*) AS FLOAT) FROM cut_short",
+        warn=0,
+        fail=NEVER,  # the next refresh puts it right
+        higher_is_better=False,
+        describe="index members whose prices begin where a refresh began: no momentum until they have a year of them",
+        examples=CUT_SHORT
+        + "SELECT TOP 50 c.*, l.name FROM cut_short c JOIN core.listing l ON l.listing_id = c.listing_id "
+        "ORDER BY c.listing_id",
+    ),
+    Check(
+        "wrong_listing_facts",
+        _WRONG_FACTS + "SELECT CAST(COUNT(*) AS FLOAT) FROM wrong",
+        warn=0,
+        fail=NEVER,  # research reads none of them (a price carries its own currency); an order would
+        higher_is_better=False,
+        describe="shares trading today with two current RICs or ISINs, no exchange, or not the currency of their price",
+        examples=_WRONG_FACTS + "SELECT TOP 50 * FROM wrong ORDER BY fault, listing_id",
+    ),
+    Check(
+        "in_two_live_codes",
+        _IN_TWO_CODES + "SELECT CAST(COUNT(*) AS FLOAT) FROM joined",
+        warn=0,
+        fail=NEVER,
+        higher_is_better=False,
+        describe="Indian shares holding two codes LSEG has not retired: two companies stored as one listing",
+        examples=_IN_TWO_CODES
+        + "SELECT TOP 50 v.*, l.name FROM joined v JOIN core.listing l ON l.listing_id = v.listing_id "
+        "ORDER BY v.listing_id",
+    ),
+    Check(
         "in_universe_size",
         _IN_SIZES + "SELECT CAST(COUNT(*) AS FLOAT) FROM missized",
         warn=0,
-        fail=1e9,  # one gate stops every market's refresh: India's shortfall is looked at, it stops none of them
+        fail=NEVER,  # one gate stops every market's refresh: India's shortfall is looked at, it stops none of them
         higher_is_better=False,
-        describe="months from 2002 (or India's first) an Indian index (100 / 150 / 250) was more than 2 % off its size",
+        describe="months from 2002 (or India's first) an Indian index (100 / 150 / 250; the Nifty 500 as we hold it)"
+        " was more than 2 % off its size",
         examples=_IN_SIZES + "SELECT TOP 50 * FROM missized ORDER BY d DESC",
     ),
 )

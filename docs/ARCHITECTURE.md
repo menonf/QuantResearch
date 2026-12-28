@@ -34,12 +34,19 @@ This document records the decisions and the reasons for them; the code follows i
 | Layer | Technology | Holds | Why |
 |---|---|---|---|
 | **System of record** | Azure SQL Database (serverless, free offer, 32 GB) | reference data, canonical facts, ingest batches, ops, research run registry, later live trading | shared by several people from anywhere, transactional, roles per person, no server to run |
-| **Raw zone** | files: Parquet (tabular) or the original JSON / zip, under `data/<database>/raw/<vendor>/<dataset>/` | every vendor response, unchanged, with the request that produced it | immutable source for re-normalisation; a load resumes by reading back requests already answered |
-| **Research cache** | Parquet + DuckDB per researcher, under `data/<database>/cache/<asset class>/` | a local, incrementally synced copy of the canonical tables | backtests read millions of rows; local columnar reads are fast and cost no cloud compute |
+| **Raw zone** | files: Parquet (tabular) or the original JSON / zip, under `data/<azure|local>/<database>/raw/<vendor>/<dataset>/` | every vendor response, unchanged, with the request that produced it | immutable source for re-normalisation; a load resumes by reading back requests already answered. The database keeps a copy of every file but the SEC's (`ingest.raw_file`) |
+| **Research cache** | Parquet + DuckDB per researcher, under `data/<azure|local>/<database>/cache/<asset class>/` | a local, incrementally synced copy of the canonical tables | backtests read millions of rows; local columnar reads are fast and cost no cloud compute |
 
 The raw zone and the cache belong to one database (the folder is named after it), so two databases never mix
-files. A database is built and verified locally (SQL Server Express), then copied to Azure table by table with
-every id unchanged (`eqr copy-database`, which checks rows and a checksum per table on both sides).
+files. Both folders can be made again from the database alone: the cache by `eqr sync-cache`, and a raw file the folder
+lacks is written back, its sha256 checked, when its batch is asked for. So a database (or its backup) and the source
+are enough to run the research and to go on loading. Only the SEC's files are not in it - 13 GB, twice the rest, and
+free to download again (`raw_store.FILE_ONLY_VENDORS`): a load that needs one that is gone downloads it. A database is
+built and verified locally (SQL Server Express), then copied to Azure table by table with
+every id unchanged (`eqr copy-database`, which checks rows and a checksum per table on both sides), or restored on
+another SQL Server from a backup. There are two of the same name since 2026-12-24, `quant_research` on Azure and on
+the local server, and `EQR_DB_TARGET` says which one a program uses. A load goes to one of them only, so the two
+drift apart from the first load on.
 
 Free-tier compute (100k vCore-seconds a month) is spent on loads and syncs, not on research reads. A load that
 downloads for hours (the SEC's 10-Ks) stages its files and lands them in short write phases, each under the writer
@@ -74,7 +81,7 @@ How the code keeps the two the same: each asset-class package registers its sche
 whole database - the migrations, `copy-database`, an issuer merge - sees every asset class whichever command runs it.
 `tests/unit/test_database_layout.py` checks the ownership, `tests/integration/test_migrations.py` that a migrated
 database differs from the declarations in nothing. Each asset class's research cache and artifacts have a folder of
-their own too: `data/<database>/cache/<asset class>/`, `data/<database>/research/<asset class>/`.
+their own too: `data/<azure|local>/<database>/cache/<asset class>/`, `data/<azure|local>/<database>/research/<asset class>/`.
 
 ### `core` - who is who, shared by every asset class
 | Table | Key | Notes |
@@ -82,7 +89,7 @@ their own too: `data/<database>/cache/<asset class>/`, `data/<database>/research
 | `asset_class` | `asset_class` | the asset classes (`equity`, `fixed_income`): each is a package and a schema of the same name |
 | `instrument_type` | `instrument_type` | what a listing can be, and the asset class that loads and studies it: equity, etf, fund (a closed-end fund, a UK investment trust: an index member, but research leaves it out) and index (an equity index's level) are the equity research's; bond the fixed income research's; fx (one unit of a currency priced in US dollars: an exchange rate) belongs to none - every asset class may convert with it |
 | `id_type` | `id_type` | the kinds of code an issuer or listing is known by, each described |
-| `vendor` | `vendor_id` | the data sellers with fixed small ids (1 refinitiv / LSEG, 2 sec, 3 yahoo, 4 financedatabase, 5 norgate, 6 tiingo, 7 simfin, 8 sraf - Notre Dame's Loughran-McDonald dictionary, 9 repository - corrections this repository states itself, 10 ice - its bond indices' constituent files, 11 fred - their official levels), used by every other table and the same in every database |
+| `vendor` | `vendor_id` | the data sellers with fixed small ids (1 refinitiv / LSEG, 2 sec, 3 yahoo, 4 financedatabase, 5 norgate, 6 tiingo, 7 simfin, 8 sraf - Notre Dame's Loughran-McDonald dictionary, 9 repository - corrections this repository states itself, 10 ice - its bond indices' constituent files, 11 fred - their official levels, 12 nse - NSE Indices' own files of the Nifty 500), used by every other table and the same in every database |
 | `issuer` | `issuer_id` | a company (or another issuer: a bond's):  name, `domicile_country` (where it is run - not where its shares trade, which is the listing's exchange), `incorporation_country` (where it is registered: UK stamp duty follows it) |
 | `listing` | `listing_id` | one tradable line - a share class, an index level, an exchange rate, a bond: the same security whatever it was called (every RIC it had is an identifier: a ticker change does not split its history): `issuer_id` (none for an index level or an exchange rate), share class, exchange (MIC), `currency` (what it is priced in: `USD`, `GBX`, later `USDT`), `instrument_type` (one of `core.instrument_type`), `listed_on`, `delisted_on` |
 | `identifier` | `identifier_id`; unique (`id_type`, `value`, `valid_from`, `market`) | (`entity_type` issuer / listing, `entity_id`, `id_type` - one of `core.id_type`: TICKER / RIC / CUSIP / ISIN / CIK / SEDOL / FIGI / PERMID / YAHOO / NORGATE / SIMFIN / ICE, `value`, `valid_from`, `valid_to`, `market`, `vendor_id` that told us); insert-only - a code held by another entity is reported, never moved. A ticker names a share only among one country's exchanges (London's AAL is Anglo American, Nasdaq's American Airlines), so its `market` (`US`, `GB`, `IN`, from its listing's exchange) is part of the key; other codes are the same everywhere (`''`). A vendor's tickers match only listings on that vendor's markets |
@@ -94,7 +101,7 @@ in every database (`schema.SEEDED`: a copy compares them, never copies them).
 | Table | Key | Notes |
 |---|---|---|
 | `classification` | (`issuer_id`, `vendor_id`, `scheme`, `valid_from`) | a company's sector / industry group / industry / sub-industry per vendor and scheme (GICS), with the dates each held; a change closes the old row and opens a new one, so history builds from the day it was first recorded |
-| `index_definition` | `index_id` | an index (our codes SP500 / SP400 / SP600, FTSE100 / FTSE250 / FTSESC, IN100 / INMID150 / INSMALL250 - India's, by our own rule): name, provider, currency, the listing carrying its level |
+| `index_definition` | `index_id` | an index (our codes SP500 / SP400 / SP600, FTSE100 / FTSE250 / FTSESC; IN100 / INMID150 / INSMALL250 - India's, by our own rule; NIFTY500 - NSE's list - and N500LARGE / N500MID / N500SMALL, its members by our rank, for their costs): name, provider, currency, the listing carrying its level |
 | `index_membership` | (`index_id`, `listing_id`, `start_date`) | point-in-time intervals; `end_date` exclusive; `vendor_id` |
 | `universe`, `universe_component` | | a research universe = indices x segment (cost, borrow) and a benchmark; defined in `ingest/reference.py` |
 | `price_bar` | (`listing_id`, `vendor_id`, `trade_date`) | **unadjusted** open / high / low / close, volume, currency |
@@ -123,6 +130,7 @@ A bond is a `core.listing` (`instrument_type` `bond`) with its ISIN and CUSIP in
 | Table | Notes |
 |---|---|
 | `ingest.batch` | one row per landed raw file: `vendor_id`, dataset, request (`source`), path, checksum, rows, `fetched_at`, status |
+| `ingest.raw_file` | the file itself, one row per batch (`batch_id`, `content`): every vendor's but the SEC's, and not what was superseded; written in the same transaction as its batch, never read by research |
 | `ops.job_run` | one row per pipeline run / step with status, rows, detail; an application lock prevents overlapping writers |
 | `ops.check_result` | the outcome of every quality gate |
 | `research.run` | every backtest: its `asset_class` (equity, fixed_income), config, config hash, code version, data snapshot (max `loaded_at`), metrics, whether it touched the hold-out |
@@ -203,12 +211,56 @@ are copied whole at each cache sync and do not move the data version.
 * **One spell per membership.** Spells of one listing in one index never overlap: two codes of one share line (a RIC
   before and after a rename) each bring a spell, and once both name the same listing they are merged
   (`ingest/membership.py`). Gate `overlapping_membership_spells` fails on any.
+* **A share that leaves the market keeps its listing.** LSEG respells the RIC of a share that stopped trading
+  (`AES.N` -> `AES.N^L26`: December 2026) and gives the new spelling no ISIN for weeks. The listing that held the RIC
+  takes the new spelling (`normalize.just_retired`, `LsegLoad._follow_retired`), its ticker ends the day after its last
+  trade, and a second listing made for it is folded into it. An earlier holder of the RIC, or a retired one stored
+  beside the live one (Supernus beside Indivior, which bought it and took its ticker), is another share. LSEG may have
+  no prices under the new spelling at first: a refresh asks for a missing last month until it comes (for 100 days).
+  Gate `retired_shares_recorded_twice` lists any left. Until 2026-12-27 each leaver became a new listing: 26 US and
+  London shares lost their index history or their prices, about 0.6 % of all member-years.
+* **A share keeps its company.** Accounts belong to the company, so a share given another one loses them. LSEG names a
+  share's company anew when it reorganises under a holding company or moves abroad (another CUSIP or PermID), and now
+  and then answers nothing for a share. A share whose company is known by a code keeps it, and a code nobody has is
+  added to that company (`LsegLoad._keep_companies`; the report's `companies_kept` names them). Gate
+  `accounts_without_a_share` lists companies left with accounts and no share. Until 2026-12-28 the share moved to a new
+  company: Sysco's and IG Group's accounts from before December 2025 were out of the backtests' sight.
+* **A share that joins an index is held like the members a build loaded.** A refresh asks everyone for the last weeks,
+  and the shares whose first membership began within 100 days of them for all a build would have asked: dividends,
+  splits, share counts, statements and estimates from the start (`load_lseg.joiner_rics`, `LsegLoad.asks`). Their
+  prices, and those of a share back in an index after years out, are asked once, as histories, by what is missing
+  (`LsegLoad._history_missing`). Gate `joiners_without_history` lists members whose prices begin where a refresh began.
+  Until 2026-12-27 only India's new shares got their earlier prices: 19 shares that joined a US or London index in
+  November and December 2026 had none before 2 November, so no momentum and no trailing dividends.
+* **A refresh never replaces a good price with an adjusted one.** LSEG's `get_data` closes, which a refresh asks because
+  they cost one request per 50 shares, come adjusted for every split, spin-off and special dividend after their day,
+  whatever `Adjusted` says. A share's are taken only where they equal the closes already stored
+  (`normalize.closes_agree`); one whose do not is asked by history (a few a month). Capital changes are asked for the
+  last year: LSEG's window goes by a day before the ex-date (it seems the announcement's), so a refresh that asked from
+  the first of the month never saw Bosch's 1-to-20 split of 2026-12-23, four others nor a spin-off. Until 2026-12-27
+  only India's closes were checked: twenty US and London shares had the first half of November overwritten (SiTime's
+  417.90 became 139.30), so a split showed as a loss.
+* **The open spells are today's member lists.** The replay starts from them, but the events between miss whole reviews:
+  of the FTSE review of June 2026 LSEG has none. Today's list wins (`membership.moves_events_miss`), and the move is
+  dated by LSEG's member lists of past days (`_MemberLists.day_of`): the first quarterly review whose list shows it,
+  between the first of our own landed lists that does and the one before. Each past list is asked once, ever. A member
+  since the start that leaves with no event keeps its history from the first list landed. A refresh notes each such move
+  (`moves_events_miss`). Until 2026-12-27 seven of 521 London members were no longer in an index, seven were missing
+  and twelve stood in the wrong one.
+* **A share's codes and currency are today's.** Names and codes are asked again each month; a RIC, ISIN, CUSIP or SEDOL
+  that is no longer the share's ends the day the new one took effect, or was first seen
+  (`LsegLoad._close_replaced_codes`), and a listing's currency is its latest price's. A RIC that ended is no longer asked
+  for prices: it answers with the leftover trades of the exchange the share left (General Motors in New York after its
+  move to Nasdaq in November 2026), and each refresh wrote the one over the other. The new RIC joins the listing that
+  holds its ISIN (`_follow_moved`), so the share keeps its history. Gate `wrong_listing_facts` lists live
+  shares with two current RICs or ISINs, no exchange or another currency.
 * **One index of a market at a time.** A market's indices never share a member (S&P 500 / 400 / 600, FTSE 100 / 250 /
   SmallCap), but a replay can leave a listing in two: a leaver with no join event is dated a member since the window
   opened, a joiner with no leave event a member until today - LSEG's London events miss many moves before 2010 (3i in
   both the FTSE 100 and the SmallCap from 2005 to 2009). `ingest/membership.disjoint` keeps what the events and today's
-  member lists say and moves the dates the replay inferred to fit them; a move neither event dates (Computacenter, from
-  the FTSE 250 to the 100 some time after 2009) is put halfway, and two contradicting events go to the larger index.
+  member lists say and moves the dates the replay inferred to fit them; a move into today's index that no event dates
+  (Computacenter, from the FTSE 250 to the 100 some time after 2009) is dated from past lists like the ones above, one
+  between two past spells is put halfway, and two contradicting events go to the larger index.
   Gate `members_of_two_indices` lists any left; research's `indices.segments` puts each listing-day in one index too.
 * **No member before it traded.** A vendor replaying today's members backwards dates a member with no join event to
   the start of its window (LSEG misses some joins - Arcosa's 2018 spin-off). A spell never starts before the
@@ -272,7 +324,7 @@ lines: `research_core`'s schemas, then one per asset class (section 3).
 
 ```
 src/research_core/         shared by every asset class
-  settings.py              configuration (environment variables + keyring), no secrets in code
+  settings.py              configuration (environment variables, then .env, then the keyring), no secrets in code
   charts.py                the notebooks' charts, one consistent style
   data/
     db/                    engine, schema (the schemas core / ingest / ops / research: asset classes, vendors,
@@ -280,7 +332,8 @@ src/research_core/         shared by every asset class
                            results, the run registry, strategy rules; and the asset classes' registry),
                            upsert (change-only writes),
                            migrate (Alembic from Python), copy (a database copied table by table and proved)
-    raw_store.py           the raw zone: land a vendor response, register its batch, read it back, prune
+    raw_store.py           the raw zone: land a vendor response, register its batch, keep it in the database, read it
+                           back from either, prune
     ops.py                 job runs and the writer lock
     quality.py             a check, its outcome, running checks as gates
     identity.py            vendor identifiers -> issuer / listing (matching rules, conflicts, merges)
@@ -292,6 +345,8 @@ src/research_core/         shared by every asset class
     backtest.py            books to daily returns, with costs, borrow fees and buying taxes; a drift band
     portfolio.py           weights: quantile (top and bottom, or every quantile), buffered, by size, capped,
                            beta-neutral
+    quantiles.py           whether a score sorts its universe: each quantile a book against the average member, the
+                           t-statistic of every step down, the eras its order held; refuses a score that ties many
     tilt.py                a benchmark plus active tilts on a factor risk model: score over specific risk, neutral
                            to chosen factors and beta, bounded per name, scaled to a budget of active risk
     allocation.py          predictions to books: deciles and top-K; equal, inverse-volatility, HRP and mean-variance
@@ -300,7 +355,8 @@ src/research_core/         shared by every asset class
     finish.py              a finished backtest measured and registered, the same for every strategy (daily or
                            monthly periods)
   analytics/
-    performance/           metrics (CAGR, volatility, Sharpe, drawdown; active measures, up and down capture),
+    performance/           metrics (CAGR, volatility, Sharpe, drawdown; active measures and their t-statistics, up
+                           and down capture),
                            tracking (tracking error, by year), periods (returns and risk over a dashboard's periods),
                            holdings (overlap, active share, concentration, exposures)
     risk/                  statistics (historical VaR and CVaR, bias and Q statistics, Kupiec, conditional moves)
@@ -318,7 +374,8 @@ src/equity_research/       everything that knows about shares
                            facts, filing text, estimates
     cache.py               the research cache's table list; artifacts.py: the artifact store bound to the returns
                            method
-    reads.py               the cache reads research loaders share, and the first preferred vendor's row
+    reads.py               the cache reads research loaders share, always in one row order (the same data gives the same
+                           book on any database), and the first preferred vendor's row
     panels.py              point-in-time panels: prices (raw, adjusted for splits and spin-offs, total return),
                            membership, accounts as of t
     accounting.py          TTM figures, earnings surprises and items as known on a date (vendor-neutral)
@@ -328,17 +385,22 @@ src/equity_research/       everything that knows about shares
   ingest/
     vendors/<vendor>/      fetch + normalise for one vendor: refinitiv (LSEG, live), norgate, sec (XBRL facts;
                            filing indexes and the text of annual reports), yahoo, financedatabase, tiingo, simfin,
-                           sraf (the Loughran-McDonald dictionary)
+                           sraf (the Loughran-McDonald dictionary), nse (the Nifty 500's files: parse, resolve,
+                           replay)
     countries.py           country names as vendors write them -> ISO codes
     membership.py          membership spells made consistent: overlaps merged, none before the first trade;
-                           India's rule (`RankRule`, `rank_segments`, `assign_segments`, `segment_spells`)
+                           India's rule (`RankRule`, `rank_segments`, `assign_segments`, `segment_spells`); the
+                           Nifty 500's cost tiers (`tier_members`)
     reference.py           our indices and universes (codes, costs, benchmarks); India's rule (`IN_RULE`)
     classification.py      sector history: record what a vendor says today, close what changed
-    corrections/           corporate actions no vendor recorded (corporate_actions.csv), stated by the repository
+    corrections/           corporate actions no vendor recorded (corporate_actions.csv), stated by the repository;
+                           NSE names and symbols no file resolves (nse_names.csv)
   quality/                 the equity data-quality checks used as gates; the audit (architecture rules, fitness)
-  pipelines/               sources (the list a build / refresh runs), load_lseg (+ probe), load_norgate (+ probe),
+  pipelines/               sources (the list a build / refresh runs), load_lseg, load_norgate (+ probe),
                            load_benchmarks, load_financedatabase, load_sec, load_tiingo (+ probe), load_simfin
-                           (+ probe), load_estimates (+ probe), load_sec_text, load_rules, load_corrections, refresh
+                           (+ probe), load_estimates (+ probe), load_sec_text, load_rules, load_corrections, load_nse,
+                           refresh; probe_lseg (what each market's load relies on, asked before it runs), probes (what
+                           the probes share)
   strategies/
     factors.py             momentum (plain and residual), value, quality, low volatility, net share issuance,
                            cash-flow yield, accruals, magic formula
@@ -354,6 +416,8 @@ src/equity_research/       everything that knows about shares
     rules.py               strategies' rule sets: their files, checks and checksum, read back through the cache
     runs.py                a registered run rebuilt from its config: its book on a day, its backtest again; a run
                            found by its settings
+    quarterly_list.py      the quarter's orders for a small India account: QGARP in 20 names and whole shares
+                           (`eqr quarterly-list`); reads the cache only
     markets.py             each strategy of 3.1-3.7 in every market (S&P 1500, FTSE All-Share, India 500): its
                            headline settings unchanged, only the universe chosen; the comparison table and how much
                            of each market the signals cover
@@ -361,17 +425,22 @@ src/equity_research/       everything that knows about shares
     indices.py             rebuild an index (by market value or equally) from its members
     dashboard.py           the stock traits behind a factor dashboard; the default dashboard's factor books
     screen.py              today's ranking of any registered strategy, with the numbers behind it
+    strategy_report.py     what notebooks 3.1-3.7 report about a run: its record against its benchmark, its years and
+                           eras, its holdings, two versions side by side, the findings in words
     risk/                  risk_styles (BFRE's substyles), risk_data (its inputs), risk_model (exposures, factor
                            returns, covariance, specific risk), portfolio_risk (a portfolio's risk, VaR, stress)
   ml/                      the machine-learning plan: features, model_features, text_features, linear, boosting,
-                           deep, latent, autoencoder, causal, ml_strategy, assessment, synthetic
-  research/                helpers for the notebooks only (inventory, notebook)
+                           deep, latent, autoencoder, causal, ml_strategy, assessment, synthetic; study (the
+                           universe, window, folds, inputs and stored models that notebooks 5.1-5.11 share)
+  research/                helpers for the notebooks only (inventory, notebook; strategy_notebook: the tables and
+                           charts of notebooks 3.1-3.7, one call a cell)
 
 src/fixed_income_research/ bond indices from their constituents (ICE's month-end files)
   cli.py                   the `fir` command: load-ice, reload-ice, load-index-levels, checks, sync-cache
   data/                    schema (the bond tables), cache (its own folder: loading bonds never moves the
                            equity data version), index_data (one index as monthly panels, cut at a date, or as
-                           one row per month end and bond for the desk's model)
+                           one row per month end and bond for the desk's model), workbooks (the Excel files the
+                           notebooks leave for the desk)
   ingest/                  ice (the constituent files -> canonical rows; a weekend month end's file may be dated
                            the Friday before), fred (official index levels),
                            reference (the indices we know)
@@ -397,12 +466,14 @@ migrations/                Alembic: one database and one history for every asset
 tests/                     unit tests (pure, no I/O) and integration tests (database, marked)
 notebooks/equity/          parameters, explanations and displays - no logic; numbered folder.position
   1_data_ingestion/        1.1 initial load, 1.2 refresh, 1.3 filing text
-  2_index_replication/     2.1 S&P 500, 2.2 FTSE All-Share, 2.3 India 500 (derived by rule) against the Nifty
-  3_investment_strategies/ us/, uk/, india/: 3.1 multi-factor long-only, 3.2 with earnings surprise, 3.3 with learned
-                           value, 3.4 long-short, 3.5 GARP rules, 3.6 QGARP, 3.7 revised long-only (specified before
-                           it ran; docs/STRATEGY_REVIEW.md), one notebook each per market, 2004 to the end of 2026
-                           with no hold-out (markets.full_configs); strategies_across_markets (3.8): every strategy
-                           in every market side by side, then the hold-out
+  2_index_replication/     2.1 S&P 500, 2.2 FTSE All-Share, 2.3 the Nifty 500 from NSE's own files, beside
+                           our India 500 (derived by rule)
+  3_investment_strategies/ us/, uk/, india/: 3.1 index tilt (specified before it ran; docs/STRATEGY_REVIEW.md),
+                           3.2 multi-factor, 3.3 with earnings surprise, 3.4 GARP, 3.5 QGARP, 3.6 long-short,
+                           3.7 multi-factor with learned value, one notebook each per market, 2004 to the end of 2026
+                           with no hold-out (markets.full_configs), India's on NSE's Nifty 500 too;
+                           strategies_across_markets (3.8): every strategy in every market side by side, then the
+                           hold-out; india_500_vs_nifty_500 (3.9): India's seven on both universes side by side
   4_portfolio_analytics/   4.1 factor dashboard, 4.2 risk model, 4.3 stock screen
   5_machine_learning/      docs/ML4T_PLAN.md: 5.1 research protocol, 5.2 features, 5.3 linear models, 5.4 gradient
                            boosting, 5.5 ML strategies, 5.6 strategy assessment, 5.7 latent factors, 5.8 deep
@@ -420,8 +491,8 @@ the metadata (the migrations, a database copy, an issuer merge) loads every asse
 
 ## 5. Building a database
 
-From an empty database (notebook 1.1, or `eqr build`, or one source at a time: `eqr load-lseg`, `eqr load-benchmarks`,
-`eqr load-sec`...):
+From an empty database, which `eqr create-database` makes (notebook 1.1, or `eqr build`, or one source at a time:
+`eqr load-lseg`, `eqr load-benchmarks`, `eqr load-sec`...):
 
 * `load_lseg --market UK` - London: the FTSE 100 / 250 / SmallCap the same way, with what differs there (checked live,
   `eqr probe-lseg-uk`): official closes (`OFF_CLOSE` - London's last trade is often after the closing auction), in pence;
@@ -464,12 +535,39 @@ From an empty database (notebook 1.1, or `eqr build`, or one source at a time: `
   refresh's `TR.PriceClose` comes adjusted for capital changes after its day, so it is taken only where it equals the
   stored closes, else that RIC gets a history; statements quarterly and yearly as first reported (`FQ`, `Orig`), the
   fourth quarter derived as the year less three; share lines joined by their ISINs' history (a face-value split
-  changes the ISIN, often the RIC: Asian Paints, 2013), the retired symbol dated over its line's life. NSE opens some
+  changes the ISIN, often the RIC: Asian Paints, 2013), but never two codes trading today under two ISINs (LSEG's
+  history gives National Standard the ISIN of Protean eGov: `normalize.own_isins`, gate `in_two_live_codes`), the
+  retired symbol dated over its line's life. NSE opens some
   weekends (Budget day, Diwali's Muhurat session): the audit takes those bars where India's shares and levels all
   traded. Gate `in_universe_size` counts months from 2002 an index was 2 % off its size. Sources `refinitiv_in` and
   `estimates_in`, in the default `EQR_SOURCES` after London's since 2026-12-23 (a refresh: prices, actions and
   rates daily, ~200 requests; discovery, listings, counts, statements, members and I/B/E/S on the first refresh
   after a month end, ~650 more); a trial: `--start --end --candidates 50`.
+* `load_nse` (`eqr load-nse`; no LSEG request) - the Nifty 500 as NSE Indices published it, index `NIFTY500` under
+  vendor 12 `nse` (migration 0003), beside our rule's IN500, which it leaves as it is. No one sells its history, but
+  NSE publishes it in pieces that overlap: the change file `IndexInclExcl.xls` (every inclusion and exclusion by
+  company name, August 1998 - September 2020), monthly constituent lists (April 2013 - March 2022, CSV then PDF, a zip
+  a month), press releases since June 2020 (reviews, replacements, demergers' temporary dummies), the list CSV (name,
+  symbol, ISIN: today's, and the Internet Archive's copies from 2006), and the symbol-change, name-change and
+  listed-shares files. Each is landed as downloaded; a month's zip, a release and an archived copy once ever. Step
+  `members` (no downloads) resolves each row to one of our companies - by ISIN; by symbol (a dummy's real symbol,
+  the ISIN NSE's lists pair it with, our NSE ticker, the symbol-change chain); by name (the name a company had on the
+  row's date, from the name-change file - "Bajaj Auto" was Bajaj Holdings' until 2008 - then the symbols NSE paired
+  the name with, nearest the row's date first, then one listing's name); else `corrections/nse_names.csv` - replays the
+  events in date order, makes each of the 130 complete lists agree on its date (an event within 5 days explains a
+  difference), and holds each company's spells on its share line of the time: a face-value split hands it to the new
+  line, a second line trading beside the first (LSEG files IDBI Bank's 1999-2005 shares under IDBI) neither takes it
+  nor ends it. A name marked "-Old" / "(Erstwhile)" is a company of its own only while its plain namesake is a member
+  too. Members we hold no listing for (Tata Motors' DVR line, kept out on purpose; REITs, since September 2026;
+  companies LSEG lacks, mostly gone by 2003) keep NSE's key and still count, so the replay's size is checked whole;
+  those LSEG lists (the screen, the retired search) are landed as `member_rics`, which `LsegLoad.candidates` reads (and
+  marks read; a newer list supersedes an unread one), so the next India load fetches them and the next `members` step
+  holds them. The members are then ranked each month end
+  by our free-float value into cost tiers N500LARGE / N500MID / N500SMALL (100 / 150 / the rest; vendor `repository`,
+  source `nifty500-tiers-v1`), costed as IN100 / INMID150 / INSMALL250; universe NIFTY500 (benchmark `.NIF500TRI`).
+  Built 2026-12-24 (on Azure 2026-12-25): 1,773 spells, 10 list differences, a priced listing for 99.8 % of member month ends since 2004.
+  NSE's files say "not to be used for any commercial purpose": research only, never redistributed. Not in
+  `EQR_SOURCES`: rerun after a review (March and September) or a replacement.
 * `load_lseg` - members of the S&P 500 / 400 / 600 since 2000 (today's lists replayed backwards through every joiner
   and leaver; LSEG's S&P 400 history begins 2001-07-20 and its S&P 600's 2001-01-16 - before then the S&P 1500 is the
   S&P 500 alone), listings, codes and sectors, unadjusted daily prices, dividends, splits (confirmed by the price) and
@@ -520,7 +618,8 @@ From an empty database (notebook 1.1, or `eqr build`, or one source at a time: `
   the request at one request each until the client's runaway guard stops it. It is a source of its own
   (`estimates`, after `refinitiv` in `EQR_SOURCES`), so `eqr build` and `eqr refresh` run it; the load ends at the
   last month end (fixed request descriptions all month), and a refresh asks only once a new month end has passed
-  (~400 requests).
+  (~400 requests). A month end counts as held when its revision counts, the last thing asked, are stored (one
+  transaction a date), so a load that stopped part way is taken up again by the next refresh.
 
 Afterwards `eqr refresh` keeps everything current (the daily job) and ends with the quality gates.
 
@@ -529,11 +628,14 @@ Afterwards `eqr refresh` keeps everything current (the daily job) and ends with 
 One database; separation by **role**, not by copies: `loader` writes `core`, `ingest`, `ops` and every asset class's
 schema (`equity`, `fixed_income`); `researcher` reads them and writes `research`. A role can be given one asset class
 only - its schema, plus `core` - because each asset class's tables are in a schema of their own. Each person has their
-own login and their own local cache. Schema changes go through Alembic migrations only.
+own login and their own local cache (README, *Sharing the database*, has the statements for a researcher's login).
+Schema changes go through Alembic migrations only.
 
 ## 7. Running a strategy month by month (design - not built yet)
 
-*Proposed 2026-11-08 for review; nothing below exists in code yet.* A tested strategy can be run as a **book**: each
+*Proposed 2026-11-08 for review; nothing below exists in code yet.* (Since 2026-12-26 `eqr quarterly-list` prints one
+small India account's orders by the same principles - only removals, each with a reason from this section's list - but
+keeps its record in files the user saves, not in these tables.) A tested strategy can be run as a **book**: each
 month the system builds the portfolio the strategy would hold, a person reviews it and may only remove names, and
 both books - the systematic one and the one actually held - are tracked from then on. The person's judgement is
 then measured, not assumed: after a year the gap between the two books says whether the vetoes earned or cost money.
@@ -591,5 +693,5 @@ A `manager` role writes `book`; `researcher` reads it. A book is a portfolio of 
 ### Order of work
 
 B0 the ML4T snapshot -> B1 the `book` tables -> B2 rebalance, veto, approve -> B3 the report -> **paper** from the
-first rebalance after the 2025 hold-out is opened -> a year of paper results -> `live`, if the evidence holds. A
-broker connection, and whether to run long-short (borrowing) or long-only, are decided then, on that evidence.
+first rebalance after B3 (notebook 3.8 has opened the hold-out, 2025 on, so only new months are unseen data) -> a
+year of paper results -> `live`, if the evidence holds. A broker connection, and whether to run long-short (borrowing) or long-only, are decided then, on that evidence.

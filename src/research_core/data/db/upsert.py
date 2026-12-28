@@ -138,6 +138,20 @@ def check_fits(frame: pd.DataFrame, table: sa.Table) -> None:
                 )
 
 
+def stacked(parts: Sequence[pd.DataFrame]) -> pd.DataFrame:
+    """The rows of ``parts`` (at least one) as one frame to write, with every column any of the filled ones has.
+
+    A column a part knows nothing of (all missing: a dividend's split ratio) does not decide the column's type. pandas
+    ignores such columns only until a coming version, and says so at every call: hundreds of warnings in one refresh.
+    """
+    filled = [p for p in parts if not p.empty]
+    if not filled:
+        return parts[0].reset_index(drop=True)
+    columns = list(dict.fromkeys(c for p in filled for c in p.columns))
+    known = [p.dropna(axis="columns", how="all") for p in filled]
+    return pd.concat(known, ignore_index=True).reindex(columns=columns)
+
+
 def _chunks(items: list[tuple[Any, ...]], size: int) -> Iterable[list[tuple[Any, ...]]]:
     for i in range(0, len(items), size):
         yield items[i : i + size]

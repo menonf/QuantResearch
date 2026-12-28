@@ -34,6 +34,7 @@ from equity_research.ingest.reference import write_reference
 from equity_research.ingest.vendors.norgate import VENDOR
 from equity_research.ingest.vendors.norgate import normalize as norm
 from equity_research.ingest.vendors.norgate.client import INDEXES, NorgateClient
+from equity_research.pipelines.probes import check
 from research_core.data import ops
 from research_core.data.db import schema as core_schema
 from research_core.data.db.schema import vendor_id
@@ -408,13 +409,6 @@ def probe(client: NorgateClient | None = None) -> pd.DataFrame:
     """
     rows: list[dict[str, Any]] = []
 
-    def check(name: str, run: Any) -> None:
-        try:
-            ok, detail = run()
-        except Exception as exc:
-            ok, detail = False, f"{type(exc).__name__}: {exc}"[:300]
-        rows.append({"check": name, "ok": bool(ok), "detail": str(detail)[:300]})
-
     try:
         c = client or NorgateClient()
         c.check()
@@ -423,10 +417,11 @@ def probe(client: NorgateClient | None = None) -> pd.DataFrame:
     rows.append({"check": "Norgate Data Updater running", "ok": True, "detail": ""})
     for code, (watchlist, _, _) in INDEXES.items():
         check(
+            rows,
             f"{code} current & past members",
             lambda w=watchlist: (len(c.symbols(w)) > 400, f"{len(c.symbols(w))} symbols"),
         )
-    check("history reaches back to", lambda: (True, c.describe("AAPL")["first_quoted"]))
+    check(rows, "history reaches back to", lambda: (True, c.describe("AAPL")["first_quoted"]))
 
     def split() -> tuple[bool, str]:
         acts = norm.actions(c.prices("ORLY", "2025-06-02", "2025-06-13"))
@@ -434,8 +429,9 @@ def probe(client: NorgateClient | None = None) -> pd.DataFrame:
         ok = len(found) == 1 and abs(float(found["ratio"].iloc[0]) - 15.0) < 0.01
         return ok, str(found.to_dict(orient="records"))
 
-    check("ORLY 2025 split read as 15-for-1", split)
+    check(rows, "ORLY 2025 split read as 15-for-1", split)
     check(
+        rows,
         "ORLY unadjusted close before the split",
         lambda: (
             (b := norm.bars(c.prices("ORLY", "2025-06-06", "2025-06-09")))["close"].iloc[-1] > 1000,
@@ -443,6 +439,7 @@ def probe(client: NorgateClient | None = None) -> pd.DataFrame:
         ),
     )
     check(
+        rows,
         "AAPL in the S&P 500",
         lambda: (
             not (m := norm.memberships(c.membership("AAPL", "S&P 500", "2025-01-01", "2025-12-31"))).empty,
@@ -455,9 +452,11 @@ def probe(client: NorgateClient | None = None) -> pd.DataFrame:
         about = c.describe(gone[0]) if gone else {}
         return bool(gone) and about.get("last_quoted") is not None, f"{len(gone)} delisted, e.g. {about}"
 
-    check("delisted members described", delisted)
+    check(rows, "delisted members described", delisted)
     for code, (_, _, symbol) in INDEXES.items():
         october = (symbol, "2025-10-01", "2025-10-31")
-        check(f"{code} level {symbol}", lambda q=october: (len(norm.bars(norm.as_level(c.prices(*q)))) > 15, q[0]))
-    check("domicile as a country code", lambda: ((d := country_code(c.describe("ACN")["domicile"])) == "IE", d))
+        check(
+            rows, f"{code} level {symbol}", lambda q=october: (len(norm.bars(norm.as_level(c.prices(*q)))) > 15, q[0])
+        )
+    check(rows, "domicile as a country code", lambda: ((d := country_code(c.describe("ACN")["domicile"])) == "IE", d))
     return pd.DataFrame(rows)

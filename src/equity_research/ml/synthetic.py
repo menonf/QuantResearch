@@ -437,12 +437,6 @@ def month_compound(daily: pd.DataFrame, month_ends: pd.DatetimeIndex) -> pd.Data
     return pd.DataFrame(np.expm1(change.to_numpy()), index=at.index, columns=at.columns).iloc[:-1]
 
 
-def month_sum(daily: pd.Series, month_ends: pd.DatetimeIndex) -> pd.Series:
-    """A daily series (costs, say) summed over each month after a month end (at the earlier end)."""
-    cumulative = daily.fillna(0.0).cumsum().reindex(month_ends, method="ffill").fillna(0.0)
-    return (cumulative.shift(-1) - cumulative).iloc[:-1]
-
-
 def book_returns(book: pd.DataFrame, daily: pd.DataFrame, month_ends: pd.DatetimeIndex) -> pd.Series:
     """A book of month-end weights (``date x listing``) held for each following month on ``daily`` returns."""
     monthly = month_compound(daily, month_ends)
