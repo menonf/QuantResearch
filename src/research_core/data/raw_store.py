@@ -7,8 +7,13 @@ Files live under ``<raw zone>/<vendor>/<dataset>/<yyyy>/<mm>/<sha256[:16]>-<name
 SHA-256 of the content is part of the batch key: landing the same content again returns the existing batch instead
 of a duplicate - re-running a load never re-fetches or re-lands what is already there.
 
+**The database keeps the files too** (``ingest.raw_file``), all but those of :data:`FILE_ONLY_VENDORS`: whoever has
+the database can refresh and replay it without the folder. The folder is read first; a file missing from it is written
+back from the database when its batch is asked for (:func:`get_batch`). A batch whose file is in neither place counts
+as not landed for whoever would reuse it (:func:`find_batch`, :func:`recent_batch`), so the request is made again.
+
 Files a vendor hands out again for free at any time (the SEC's monthly bulk file) need not be kept forever:
-:func:`prune` removes all but the newest of them. Their ``ingest.batch`` rows stay, marked
+:func:`prune` removes all but the newest of them, from both places. Their ``ingest.batch`` rows stay, marked
 ``superseded``, so every canonical row still names the delivery it came from.
 """
 
@@ -17,6 +22,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import io
+import logging
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -24,13 +30,20 @@ from pathlib import Path
 
 import pandas as pd
 import sqlalchemy as sa
-from sqlalchemy.engine import Connection
+from sqlalchemy.engine import Connection, Engine
 
 from research_core.data.db import schema
 from research_core.data.db.schema import vendor_code, vendor_id
 from research_core.settings import REPO_ROOT, get_settings
 
+log = logging.getLogger(__name__)
+
 CHUNK = 8 << 20
+
+#: Vendors whose files stay in the raw zone only: the SEC's are 13 GB, twice the rest of the database, and free to
+#: download again. Everything else is kept in the database too - LSEG's answers cost days of its daily allowance, and
+#: NSE's and the Internet Archive's pages may be gone tomorrow.
+FILE_ONLY_VENDORS = frozenset({"sec"})
 
 
 @dataclass(frozen=True)
@@ -83,6 +96,38 @@ def _existing(conn: Connection, dataset: str, checksum: str) -> tuple[int, str, 
     return int(row[0]), vendor_code(int(row[1])), str(row[2]), None if row[3] is None else int(row[3])
 
 
+def _stored(conn: Connection, batch_id: int) -> bool:
+    """Whether the database holds this batch's file."""
+    f = schema.raw_file
+    return conn.execute(sa.select(f.c.batch_id).where(f.c.batch_id == batch_id)).first() is not None
+
+
+def _store(conn: Connection, batch_id: int, vendor: str, path: Path) -> bool:
+    """Put a batch's file into the database, unless it is there or its vendor's stay out; True when written."""
+    if vendor in FILE_ONLY_VENDORS or _stored(conn, batch_id):
+        return False
+    conn.execute(sa.insert(schema.raw_file).values(batch_id=batch_id, content=path.read_bytes()))
+    return True
+
+
+def _restore(conn: Connection, batch: Batch) -> bool:
+    """Write a batch's file back into the raw zone from the database; False when the database does not hold it.
+
+    The file appears whole or not at all (written aside, then renamed), and only when its bytes are the ones landed.
+    """
+    f = schema.raw_file
+    content = conn.execute(sa.select(f.c.content).where(f.c.batch_id == batch.batch_id)).scalar()
+    if content is None:
+        return False
+    if hashlib.sha256(content).hexdigest() != batch.checksum:
+        raise ValueError(f"batch {batch.batch_id}: the file in the database is not the one landed (its sha256 differs)")
+    batch.path.parent.mkdir(parents=True, exist_ok=True)
+    part = batch.path.with_name(batch.path.name + ".part")
+    part.write_bytes(content)
+    part.replace(batch.path)
+    return True
+
+
 def land_file(
     conn: Connection,
     *,
@@ -95,12 +140,20 @@ def land_file(
     move: bool = False,
     raw_dir: Path | None = None,
 ) -> Batch:
-    """Copy (or move) ``path`` into the raw zone and register it; an identical file returns its existing batch."""
+    """Copy (or move) ``path`` into the raw zone and register it; an identical file returns its existing batch.
+
+    An existing batch whose file has gone (a raw zone not handed over with its database) gets it back from ``path``.
+    """
     raw_dir = raw_dir or get_settings().raw_dir
     checksum = sha256_file(path)
     found = _existing(conn, dataset, checksum)
     if found is not None:
-        return Batch(found[0], found[1], dataset, raw_dir / found[2], checksum, found[3], is_new=False)
+        known = Batch(found[0], found[1], dataset, raw_dir / found[2], checksum, found[3], is_new=False)
+        if not known.path.exists():
+            known.path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(path, known.path)
+        _store(conn, known.batch_id, known.vendor, known.path)
+        return known
     when = fetched_at or dt.datetime.now(dt.UTC).replace(tzinfo=None)
     target = _target(raw_dir, vendor, dataset, checksum=checksum, name=path.name, when=when)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -122,6 +175,7 @@ def land_file(
         )
         .returning(schema.batch.c.batch_id)
     ).scalar_one()
+    _store(conn, int(batch_id), vendor, target)
     return Batch(int(batch_id), vendor, dataset, target, checksum, rows, is_new=True)
 
 
@@ -195,13 +249,27 @@ def read_frame(batch: Batch) -> pd.DataFrame:
 
 
 def get_batch(conn: Connection, batch_id: int, raw_dir: Path | None = None) -> Batch:
-    """A registered batch by id."""
+    """A registered batch by id, its file written back from the database when the raw zone lacks it.
+
+    A file in neither place (the SEC's, or a superseded one) is the caller's to miss: ``batch.path`` does not exist.
+    """
     raw_dir = raw_dir or get_settings().raw_dir
     b = schema.batch
     row = conn.execute(
         sa.select(b.c.vendor_id, b.c.dataset, b.c.raw_path, b.c.checksum, b.c.rows).where(b.c.batch_id == batch_id)
     ).one()
-    return Batch(batch_id, vendor_code(int(row[0])), row[1], raw_dir / row[2], row[3], row[4], is_new=False)
+    batch = Batch(batch_id, vendor_code(int(row[0])), row[1], raw_dir / row[2], row[3], row[4], is_new=False)
+    if not batch.path.exists():
+        _restore(conn, batch)
+    return batch
+
+
+def _reusable(batch: Batch) -> Batch | None:
+    """``batch`` when its file can be read; None - so its request is made again - when the file is nowhere."""
+    if batch.path.exists():
+        return batch
+    log.warning("batch %d (%s %s): its file is gone - asking again", batch.batch_id, batch.vendor, batch.dataset)
+    return None
 
 
 def mark(conn: Connection, batch_id: int, status: str, detail: str | None = None) -> None:
@@ -217,14 +285,17 @@ def status(conn: Connection, batch_id: int) -> str:
 
 
 def find_batch(conn: Connection, *, vendor: str, dataset: str, source: str) -> Batch | None:
-    """The latest batch landed for exactly this request (``source``), if any - to resume a load without asking twice."""
+    """The latest batch landed for exactly this request (``source``), if any - to resume a load without asking twice.
+
+    None too when that batch's file is neither in the raw zone nor in the database.
+    """
     b = schema.batch
     row = conn.execute(
         sa.select(b.c.batch_id)
         .where(b.c.vendor_id == vendor_id(vendor), b.c.dataset == dataset, b.c.source == source)
         .order_by(b.c.batch_id.desc())
     ).first()
-    return None if row is None else get_batch(conn, int(row[0]))
+    return None if row is None else _reusable(get_batch(conn, int(row[0])))
 
 
 def dataset_batches(conn: Connection, *, vendor: str, dataset: str) -> list[Batch]:
@@ -245,7 +316,53 @@ def recent_batch(conn: Connection, *, vendor: str, dataset: str, max_age_days: f
         .where(b.c.vendor_id == vendor_id(vendor), b.c.dataset == dataset, b.c.fetched_at >= cutoff)
         .order_by(b.c.fetched_at.desc())
     ).first()
-    return None if row is None else get_batch(conn, int(row[0]))
+    return None if row is None else _reusable(get_batch(conn, int(row[0])))
+
+
+@dataclass(frozen=True)
+class Stored:
+    """What :func:`store_files` did."""
+
+    files: int  # written to the database now
+    bytes: int
+    already: int  # in the database before
+    missing: list[int]  # batches whose file is not in the raw zone either
+    changed: list[int]  # batches whose file is not the one landed: never stored
+
+
+def store_files(engine: Engine, *, raw_dir: Path | None = None, per_transaction: int = 50) -> Stored:
+    """Put every batch's file the database lacks into it, from the raw zone; run again, it continues.
+
+    For databases older than ``ingest.raw_file``: a landing stores its file itself. Files of
+    :data:`FILE_ONLY_VENDORS` and superseded ones stay out. Each file's sha256 is checked against its batch's first.
+    """
+    raw_dir = raw_dir or get_settings().raw_dir
+    b, f = schema.batch, schema.raw_file
+    outside = [vendor_id(v) for v in sorted(FILE_ONLY_VENDORS)]
+    with engine.connect() as conn:
+        rows = conn.execute(
+            sa.select(b.c.batch_id, b.c.vendor_id, b.c.raw_path, b.c.checksum, f.c.batch_id.label("held"))
+            .select_from(b.outerjoin(f, f.c.batch_id == b.c.batch_id))
+            .where(b.c.vendor_id.not_in(outside), b.c.status != "superseded")
+            .order_by(b.c.batch_id)
+        ).all()
+    todo = [r for r in rows if r.held is None]
+    files = size = 0
+    missing: list[int] = []
+    changed: list[int] = []
+    for start in range(0, len(todo), per_transaction):
+        with engine.begin() as conn:
+            for r in todo[start : start + per_transaction]:
+                path = raw_dir / r.raw_path
+                if not path.exists():
+                    missing.append(int(r.batch_id))
+                elif sha256_file(path) != r.checksum:
+                    changed.append(int(r.batch_id))
+                elif _store(conn, int(r.batch_id), vendor_code(int(r.vendor_id)), path):
+                    files += 1
+                    size += path.stat().st_size
+        log.info("raw files: %d / %d stored (%.0f MB)", files, len(todo), size / 1e6)
+    return Stored(files, size, len(rows) - len(todo), missing, changed)
 
 
 @dataclass(frozen=True)
@@ -285,5 +402,6 @@ def prune(
             if dry_run:
                 continue
             (raw_dir / raw_path).unlink(missing_ok=True)
+            conn.execute(sa.delete(schema.raw_file).where(schema.raw_file.c.batch_id == int(batch_id)))
             mark(conn, int(batch_id), "superseded", "file pruned: the vendor publishes it again at any time")
     return out

@@ -5,6 +5,9 @@ refresh of the last month, and its repeat.
 """
 
 import datetime as dt
+import io
+import shutil
+import zipfile
 from collections.abc import Iterator, Sequence
 from pathlib import Path
 from typing import Any, cast
@@ -12,12 +15,18 @@ from typing import Any, cast
 import pandas as pd
 import pytest
 import sqlalchemy as sa
+from conftest import scratch_database
 from sqlalchemy.engine import Engine
 
+from equity_research.ingest.vendors.nse import client as nse_client
+from equity_research.ingest.vendors.nse import normalize as nse_norm
 from equity_research.ingest.vendors.refinitiv import fields as f
-from equity_research.ingest.vendors.refinitiv.client import LsegClient, ThrottledError
+from equity_research.ingest.vendors.refinitiv import normalize
+from equity_research.ingest.vendors.refinitiv.client import LsegClient, RunawayRequestError, ThrottledError
+from equity_research.pipelines import load_lseg as ll
+from equity_research.pipelines import load_nse as ln
 from equity_research.pipelines.load_estimates import STEPS as STEPS_E
-from equity_research.pipelines.load_estimates import load_estimates
+from equity_research.pipelines.load_estimates import load_estimates, newest_estimate, refresh_estimates
 from equity_research.pipelines.load_lseg import load_lseg
 from equity_research.pipelines.refresh import written
 from equity_research.quality.audit import audit
@@ -176,7 +185,7 @@ class FakeLseg:
 
     @staticmethod
     def _close(ric: str, day: pd.Timestamp) -> float:
-        base = 100.0 + sum(map(ord, ric)) % 50
+        base = 100.0 + sum(map(ord, RENAMED.get(ric, ric))) % 50  # a renamed share is quoted as its successor
         return base / 2 if ric == "AAA.N" and day >= pd.Timestamp("2024-02-01") else base  # a 2-for-1 split
 
     def get_history(self, universe: Sequence[str], fields_: Sequence[str], start: str, end: str) -> pd.DataFrame:
@@ -241,6 +250,15 @@ def _count(engine: Engine, sql: str) -> int:
 def test_a_throttled_load_resumes_and_a_repeat_does_nothing(scratch: Engine, tmp_path: Path) -> None:
     stopped = load_lseg(scratch, start=START, end=END, client=cast(LsegClient, FakeLseg(throttle_after=5)))
     assert not stopped["complete"] and "run the load again" in stopped["stopped"]
+
+    class Unanswered(FakeLseg):
+        """Leaves its first new question without an answer, as LSEG does now and then at night."""
+
+        def _count(self, cost: int = 1) -> None:
+            raise RunawayRequestError("no answer (fake)")
+
+    unanswered = load_lseg(scratch, start=START, end=END, client=cast(LsegClient, Unanswered()))
+    assert not unanswered["complete"] and "run the load again" in unanswered["stopped"]  # a stop, not a failure
 
     resumed_client = FakeLseg()
     done = load_lseg(scratch, start=START, end=END, client=cast(LsegClient, resumed_client))
@@ -336,7 +354,7 @@ def test_the_loaded_database_copies_exactly_and_only_once(scratch: Engine, tmp_p
 
 
 def test_a_refresh_asks_prices_by_the_call_and_a_window_without_events_is_fine(scratch: Engine) -> None:
-    since = dt.date(2024, 3, 1)  # after the split and the dividend: LSEG has no event to send
+    since = dt.date(2024, 3, 1)  # after the split and the dividend: both asked again, neither written
     client = FakeLseg()
     refreshed = load_lseg(scratch, start=START, end=END, since=since, client=cast(LsegClient, client))
     assert refreshed["complete"], refreshed
@@ -354,6 +372,311 @@ def test_a_refresh_asks_prices_by_the_call_and_a_window_without_events_is_fine(s
     assert again["complete"] and repeat.requests == 0  # a rerun the same day reads every answer back
     changes = written(again)  # and, the replays having seen the refresh's prices, writes nothing
     assert changes[["inserted", "updated"]].to_numpy().sum() == 0, changes.to_string()
+
+
+#: The review of 2024-03-18, of which the events say nothing: CCC moved up to the S&P 500, BBB left it for no index.
+REVIEWED = {".SPX": ["AAA.N", "CCC.N"], ".MID": [], ".SPCY": ["DDD.N"]}
+
+
+class FakeReview(FakeLseg):
+    """After the review: CCC has a new ISIN, and DDD's daily closes come adjusted for a dividend since."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.past_lists: list[str] = []
+
+    def get_data(
+        self, universe: Sequence[str], fields_: Sequence[str], params: dict[str, Any] | None = None
+    ) -> pd.DataFrame:
+        if fields_ == f.SNAPSHOT_FIELDS:
+            self._count()
+            members = REVIEWED[universe[0][2:]]
+            return pd.DataFrame({"Instrument": members, "Exchange Ticker": [r.split(".")[0] for r in members]})
+        if fields_ == f.PAST_MEMBER_FIELDS:
+            self._count()
+            day = (params or {})["SDate"]
+            self.past_lists.append(f"{universe[0]} {day}")
+            lists = REVIEWED if day >= "2024-03-18" else MEMBERS
+            return pd.DataFrame({"Instrument": universe[0], f.PAST_MEMBER_COLUMN: lists[universe[0]]})
+        answer = super().get_data(universe, fields_, params)
+        if fields_ == f.INSTRUMENT_FIELDS:
+            answer.loc[answer["Instrument"] == "CCC.N", "ISIN"] = "USCCCNEW1000"
+        if fields_ == f.DAILY_FIELDS:
+            answer["Price Close"] = answer["Price Close"].mask(
+                answer["Instrument"] == "DDD.N", answer["Price Close"] * 0.9
+            )
+        return answer
+
+
+def test_a_refresh_takes_todays_lists_and_codes_and_no_adjusted_price(tmp_path: Path) -> None:
+    since = dt.date(2024, 3, 11)
+    with scratch_database(f"{SCRATCH}_reviewed", tmp_path) as engine:
+
+        def rows(sql: str) -> list[Any]:
+            with engine.connect() as c:
+                return [tuple(r) for r in c.execute(sa.text(sql)).all()]
+
+        def refresh(client: FakeLseg) -> dict[str, Any]:
+            return load_lseg(engine, start=START, end=END, since=since, client=cast(LsegClient, client))
+
+        assert load_lseg(engine, start=START, end=END, client=cast(LsegClient, FakeLseg()))["complete"]
+        of = (
+            "(SELECT entity_id FROM core.identifier WHERE entity_type = 'listing' AND id_type = 'RIC' AND value = '{}')"
+        )
+        closes = f"SELECT trade_date, [close] FROM equity.price_bar WHERE listing_id = {of} ORDER BY 1".format("DDD.N")
+        built = rows(closes)
+        with engine.begin() as c:  # the build was made before the review: LSEG is asked again who the members are
+            today = dt.date.today()
+            for asked, before in ((today, dt.date(2024, 3, 8)), (today.replace(day=1), dt.date(2024, 3, 1))):
+                c.execute(
+                    sa.text("UPDATE ingest.batch SET source = REPLACE(source, :asked, :before)"),
+                    {"asked": asked.isoformat(), "before": before.isoformat()},
+                )
+        client = FakeReview()
+        refreshed = refresh(client)
+        assert client.past_lists and len(client.past_lists) == len(set(client.past_lists))
+        assert refreshed["complete"], refreshed
+        assert refreshed["universe"]["moves_events_miss"] == {
+            "BBB.OQ": "SP500 -> none 2024-03-18",
+            "CCC.N": "SP400 -> SP500 2024-03-18",
+        }
+        spells = (
+            "SELECT d.code, CONVERT(VARCHAR(10), m.start_date, 23), CONVERT(VARCHAR(10), m.end_date, 23) "
+            "FROM equity.index_membership m JOIN equity.index_definition d ON d.index_id = m.index_id "
+            f"WHERE m.listing_id = {of} ORDER BY 2"
+        )
+        assert rows(spells.format("BBB.OQ")) == [("SP500", START, "2024-03-18")]
+        assert rows(spells.format("CCC.N")) == [("SP400", START, "2024-03-18"), ("SP500", "2024-03-18", None)]
+        assert refreshed["prices"]["refreshed_by_history"] == 1 and rows(closes) == built
+        isins = f"SELECT value, valid_to FROM core.identifier WHERE id_type = 'ISIN' AND entity_id = {of}"
+        assert dict(rows(isins.format("CCC.N"))) == {"USCCCXXX1000": dt.date.today(), "USCCCNEW1000": None}
+        assert run_checks(engine, [by_name("wrong_listing_facts")])[0].value == 0.0
+
+        repeat = FakeReview()
+        changes = written(refresh(repeat))
+        assert not repeat.past_lists  # asked once, ever
+        assert changes[["inserted", "updated"]].to_numpy().sum() == 0, changes.to_string()
+
+
+class FakeMove(FakeLseg):
+    """DDD has moved from New York to Nasdaq: the lists name DDD.OQ, and DDD.N answers with New York's last trades."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.priced: set[str] = set()
+
+    def get_data(
+        self, universe: Sequence[str], fields_: Sequence[str], params: dict[str, Any] | None = None
+    ) -> pd.DataFrame:
+        self.priced |= set(universe) if fields_ == f.DAILY_FIELDS else set()
+        answer = super().get_data(universe, fields_, params)
+        return answer.replace({"Instrument": {"DDD.N": "DDD.OQ"}}) if fields_ == f.SNAPSHOT_FIELDS else answer
+
+    @staticmethod
+    def _close(ric: str, day: pd.Timestamp) -> float:
+        close = FakeLseg._close(ric.replace("DDD.OQ", "DDD.N"), day)
+        return close + 0.02 if ric == "DDD.N" else close
+
+
+def test_a_share_that_moves_exchange_is_priced_under_its_new_code_alone(tmp_path: Path) -> None:
+    since = dt.date(2024, 3, 11)
+    with scratch_database(f"{SCRATCH}_moved", tmp_path) as engine:
+
+        def rows(sql: str) -> list[Any]:
+            with engine.connect() as c:
+                return [tuple(r) for r in c.execute(sa.text(sql)).all()]
+
+        assert load_lseg(engine, start=START, end=END, client=cast(LsegClient, FakeLseg()))["complete"]
+        share = "(SELECT entity_id FROM core.identifier WHERE id_type = 'RIC' AND value = 'DDD.N')"
+        closes = f"SELECT trade_date, [close] FROM equity.price_bar WHERE listing_id = {share} ORDER BY 1"
+        built = rows(closes)
+        with engine.begin() as c:  # a day passes: LSEG is asked again who the members are
+            c.execute(
+                sa.text("UPDATE ingest.batch SET source = REPLACE(source, :today, 'the day before')"),
+                {"today": dt.date.today().isoformat()},
+            )
+        for again in (False, True):
+            client = FakeMove()
+            refreshed = load_lseg(engine, start=START, end=END, since=since, client=cast(LsegClient, client))
+            assert refreshed["complete"] and rows(closes) == built
+            assert refreshed["universe"]["moved_exchange"] == ([] if again else ["DDD.OQ"])
+            assert again or client.priced >= {"AAA.N", "DDD.OQ"}
+            assert "DDD.N" not in client.priced
+        assert written(refreshed)[["inserted", "updated"]].to_numpy().sum() == 0
+        codes = f"SELECT value, valid_to FROM core.identifier WHERE id_type = 'RIC' AND entity_id = {share}"
+        assert dict(rows(codes)) == {"DDD.N": dt.date.today(), "DDD.OQ": None}
+        assert rows(f"SELECT exchange_mic FROM core.listing WHERE listing_id = {share}") == [("XNAS",)]
+        spells = f"SELECT start_date, end_date FROM equity.index_membership WHERE listing_id = {share}"
+        assert rows(spells) == [(dt.date.fromisoformat(START), None)]  # its history and its memberships are one share's
+        assert run_checks(engine, [by_name("wrong_listing_facts")])[0].value == 0.0
+
+
+class FakeNewCompany(FakeLseg):
+    """AAA has reorganised under a holding company: the same RIC, another CUSIP. LSEG passes over BBB altogether."""
+
+    def get_data(
+        self, universe: Sequence[str], fields_: Sequence[str], params: dict[str, Any] | None = None
+    ) -> pd.DataFrame:
+        answer = super().get_data(universe, fields_, params)
+        if fields_ == f.INSTRUMENT_FIELDS:
+            answer.loc[answer["Instrument"] == "AAA.N", ["ISIN", "CUSIP"]] = ["USAAAHLD1000", "AAAHLD100"]
+            return answer[answer["Instrument"] != "BBB.OQ"]
+        return answer
+
+
+def test_a_share_keeps_its_company_whatever_lseg_calls_it(tmp_path: Path) -> None:
+    gate = by_name("accounts_without_a_share")
+    with scratch_database(f"{SCRATCH}_company", tmp_path) as engine:
+
+        def rows(sql: str) -> list[Any]:
+            with engine.connect() as c:
+                return [tuple(r) for r in c.execute(sa.text(sql)).all()]
+
+        assert load_lseg(engine, start=START, end=END, client=cast(LsegClient, FakeLseg()))["complete"]
+        companies = "SELECT listing_id, issuer_id FROM core.listing ORDER BY listing_id"
+        built = rows(companies)
+        with engine.begin() as c:  # a month passes: LSEG is asked again for every code
+            c.execute(
+                sa.text("UPDATE ingest.batch SET source = source + ' asked before' WHERE dataset = 'instruments'")
+            )
+        for kept in (["AAA.N"], []):  # the second time the new code is the company's already
+            client = cast(LsegClient, FakeNewCompany())
+            refreshed = load_lseg(engine, start=START, end=END, since=dt.date(2024, 3, 11), client=client)
+            assert refreshed["complete"] and refreshed["universe"]["issuers_created"] == 0
+            assert refreshed["universe"]["companies_kept"] == kept
+            assert rows(companies) == built
+        assert written(refreshed)[["inserted", "updated"]].to_numpy().sum() == 0
+        codes = (
+            "SELECT c.value FROM core.identifier c JOIN core.listing l ON l.issuer_id = c.entity_id "
+            "JOIN core.identifier r ON r.entity_type = 'listing' AND r.entity_id = l.listing_id AND r.value = 'AAA.N' "
+            "WHERE c.entity_type = 'issuer' AND c.id_type = 'CUSIP' ORDER BY c.value"
+        )
+        assert rows(codes) == [("AAAHLD",), ("AAAXXX",)]  # one company under both
+        assert run_checks(engine, [gate])[0].value == 0.0
+        with engine.begin() as c:  # as a refresh left it until 2026-12-28: the share with a second company
+            second = c.execute(
+                sa.text("INSERT INTO core.issuer (name) OUTPUT inserted.issuer_id VALUES ('AAA')")
+            ).scalar()
+            c.execute(sa.text("UPDATE core.listing SET issuer_id = :i WHERE listing_id = :l"), {"i": second, "l": 1})
+        assert run_checks(engine, [gate])[0].value == 1.0
+
+
+#: How LSEG spells the month a RIC retires in: this one, as the RICs of the test's database are stored today.
+THIS_MONTH = f"{chr(64 + dt.date.today().month)}{dt.date.today():%y}"
+LEFT, RENAMED_OLD, RENAMED_NEW = f"BBB.OQ^{THIS_MONTH}", f"DDD.N^{THIS_MONTH}", "NEW.N"
+
+
+class FakeDepartures(FakeLseg):
+    """The day after: BBB left the market on 2024-03-20 and DDD trades as NEW; LSEG gives neither old RIC a code.
+
+    Nor does it answer BBB's last days by ``get_data`` yet, only as a history.
+    """
+
+    def get_data(
+        self, universe: Sequence[str], fields_: Sequence[str], params: dict[str, Any] | None = None
+    ) -> pd.DataFrame:
+        before = {LEFT: "BBB.OQ", RENAMED_NEW: "DDD.N", RENAMED_OLD: "DDD.N"}
+        answers = []
+        if fields_ == f.EVENT_FIELDS:
+            answers.append(super().get_data(universe, fields_, params))
+            events = [(".SPX", LEFT, "Leaver"), (".SPCY", RENAMED_OLD, "Leaver"), (".SPCY", RENAMED_NEW, "Joiner")]
+            for index, ric, change in events:
+                row = {"Instrument": index, "Date": "2024-03-20", "Constituent RIC": ric, "Constituent Name": ric}
+                answers += [pd.DataFrame([row | {"Change": change}])] if list(universe) == [index] else []
+            return pd.concat([a for a in answers if not a.empty] or answers[:1], ignore_index=True)
+        if fields_ == f.SNAPSHOT_FIELDS:
+            members = super().get_data(universe, fields_, params)
+            members["Instrument"] = members["Instrument"].map(
+                lambda r: {"BBB.OQ": LEFT, "DDD.N": RENAMED_NEW}.get(r, r)
+            )
+            return members[members["Instrument"] != LEFT]
+        for ric in universe:  # one answer per RIC, as the two spellings of DDD are one share to the parent
+            answers.append(super().get_data([before.get(ric, ric)], fields_, params).assign(asked=ric))
+        answer = pd.concat(answers, ignore_index=True)
+        own = answer["Instrument"] == answer["asked"].map(lambda r: before.get(r, r))  # BBB's dividends go to anyone
+        answer = answer[own].assign(Instrument=answer["asked"]).drop(columns="asked")
+        if fields_ == f.INSTRUMENT_FIELDS:
+            answer.loc[answer["Instrument"].isin([LEFT, RENAMED_OLD]), ["ISIN", "CUSIP"]] = ""
+        if fields_ == f.DAILY_FIELDS:
+            answer = answer[~answer["Instrument"].isin([LEFT, RENAMED_OLD])]
+        return answer.reset_index(drop=True)
+
+    def get_history(self, universe: Sequence[str], fields_: Sequence[str], start: str, end: str) -> pd.DataFrame:
+        bars = super().get_history([r.replace(LEFT, "BBB.OQ") for r in universe], fields_, start, end)
+        bars["Instrument"] = bars["Instrument"].str.replace("BBB.OQ", LEFT)
+        return bars[(bars["Instrument"] != LEFT) | (bars["Date"] < pd.Timestamp("2024-03-20"))]
+
+
+@pytest.mark.parametrize("recorded_twice", [False, True])
+def test_a_share_that_leaves_keeps_its_listing_and_its_history(
+    recorded_twice: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    since = dt.date(2024, 3, 11)
+    gate = by_name("retired_shares_recorded_twice")
+    with scratch_database(f"{SCRATCH}_retired", tmp_path) as engine:
+
+        def rows(sql: str) -> list[Any]:
+            with engine.connect() as c:
+                return [tuple(r) for r in c.execute(sa.text(sql)).all()]
+
+        def refresh() -> dict[str, Any]:
+            return load_lseg(engine, start=START, end=END, since=since, client=cast(LsegClient, FakeDepartures()))
+
+        built = load_lseg(engine, start=START, end="2024-03-08", client=cast(LsegClient, FakeLseg()))
+        assert built["complete"]
+        of = "SELECT entity_id FROM core.identifier WHERE entity_type = 'listing' AND id_type = 'RIC' AND value = "
+        listing, n_listings = rows(f"{of} 'BBB.OQ'")[0][0], len(rows("SELECT listing_id FROM core.listing"))
+        with engine.begin() as c:  # a day passes: LSEG is asked again who the members are
+            c.execute(sa.text("UPDATE core.identifier SET loaded_at = DATEADD(day, -1, loaded_at)"))
+            c.execute(
+                sa.text("UPDATE ingest.batch SET source = REPLACE(source, :today, 'the day before')"),
+                {"today": dt.date.today().isoformat()},
+            )
+        if recorded_twice:  # as every refresh did until 2026-12-27
+            with monkeypatch.context() as m:
+                m.setattr(ll.LsegLoad, "_follow_retired", lambda self, attr, *_: attr)
+                m.setattr(ll.LsegLoad, "_follow_moved", lambda *_: None)
+                assert refresh()["complete"]
+            assert run_checks(engine, [gate])[0].value == 2.0  # BBB and DDD
+            assert not rows(f"SELECT 1 FROM equity.index_membership WHERE listing_id = {listing}")  # its history lost
+
+        refreshed = refresh()
+        assert refreshed["complete"] and refreshed["universe"]["retired"] == [LEFT, RENAMED_OLD]
+        assert run_checks(engine, [gate])[0].value == 0.0
+        assert len(rows("SELECT listing_id FROM core.listing")) == n_listings
+        assert rows(f"{of} '{LEFT}'") == [(listing,)] and not rows(f"{of} 'BBB.OQ'")
+        day = "CONVERT(VARCHAR(10), {}, 23)".format
+        assert rows(
+            f"SELECT {day('start_date')}, {day('end_date')} FROM equity.index_membership WHERE listing_id = {listing}"
+        ) == [("2024-01-01", "2024-03-20")]
+        first_last = f"SELECT {day('MIN(trade_date)')}, {day('MAX(trade_date)')} FROM equity.price_bar WHERE listing_id"
+        assert rows(f"{first_last} = {listing}") == [("2024-01-01", "2024-03-19")]  # its last week, by a history
+        assert rows(f"SELECT {day('delisted_on')} FROM core.listing WHERE listing_id = {listing}") == [("2024-03-19",)]
+        codes = (
+            f"SELECT id_type, value, {day('valid_to')} FROM core.identifier WHERE entity_type = 'listing' AND entity_id"
+        )
+        assert set(rows(f"{codes} = {listing}")) == {
+            ("RIC", LEFT, None),
+            ("ISIN", "USBBBXXX1000", None),
+            ("CUSIP", "BBBXXX100", None),
+            ("TICKER", "BBB", "2024-03-20"),  # another company may trade as BBB now
+        }
+        # DDD only changed its name: one share under both RICs, a member without a break, prices from the start
+        assert rows(f"{of} '{RENAMED_OLD}'") == rows(f"{of} '{RENAMED_NEW}'")
+        assert rows(f"{first_last} = ({of} '{RENAMED_NEW}')") == [("2024-01-01", END)]
+        assert rows(
+            f"SELECT {day('start_date')}, {day('end_date')} FROM equity.index_membership "
+            f"WHERE listing_id = ({of} '{RENAMED_NEW}')"
+        ) == [("2024-01-01", None)]
+
+        changes = written(refresh())
+        assert changes[["inserted", "updated"]].to_numpy().sum() == 0, changes.to_string()
+        with engine.begin() as c:  # dated when only a part of its prices was in: the next refresh puts it right
+            c.execute(
+                sa.text("UPDATE core.identifier SET valid_to = '2024-03-09' WHERE id_type = 'TICKER' AND value = 'BBB'")
+            )
+        refresh()
+        assert ("TICKER", "BBB", "2024-03-20") in rows(f"{codes} = {listing}")
 
 
 class FakeEstimates(FakeLseg):
@@ -416,6 +739,89 @@ class FakeEstimates(FakeLseg):
         return super().get_data(universe, fields_, params)
 
 
+JOINER, JOINED = "JJJ.N", "2024-03-12"
+
+
+class FakeJoiner(FakeEstimates):
+    """A share trading since long before it joins the S&P 500 on 2024-03-12; answers keep to their request's window."""
+
+    def get_data(
+        self, universe: Sequence[str], fields_: Sequence[str], params: dict[str, Any] | None = None
+    ) -> pd.DataFrame:
+        answer = super().get_data(universe, fields_, params)
+        if fields_ == f.SNAPSHOT_FIELDS and list(universe) == ["0#.SPX"]:
+            return pd.concat([answer, pd.DataFrame({"Instrument": [JOINER], "Exchange Ticker": ["JJJ"]})])
+        if fields_ == f.EVENT_FIELDS and list(universe) == [".SPX"]:
+            row = {"Instrument": ".SPX", "Date": JOINED, "Constituent RIC": JOINER, "Constituent Name": "J"}
+            return pd.concat([answer, pd.DataFrame([row | {"Change": "Joiner"}])])
+        if fields_ == f.DIVIDEND_FIELDS and JOINER in universe:
+            dividend = {"Instrument": JOINER, "Dividend Ex Date": "2024-02-09", "Gross Dividend Amount": 0.25}
+            return pd.concat(
+                [answer, _within(pd.DataFrame([dividend | {"Dividend Type": "Regular"}]), "Dividend Ex Date", params)]
+            )
+        return _within(answer, "Date", params) if fields_ == f.SHARES_FIELDS else answer
+
+
+@pytest.mark.parametrize("cut_short", [False, True])
+def test_a_share_that_joins_after_the_build_gets_the_history_a_build_would_have_asked(
+    cut_short: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    since, today = dt.date(2024, 3, 11), dt.date(2024, 3, 20)
+    gate = by_name("joiners_without_history")
+    with scratch_database(f"{SCRATCH}_joined", tmp_path) as engine:
+
+        def rows(sql: str) -> list[Any]:
+            with engine.connect() as c:
+                return [tuple(r) for r in c.execute(sa.text(sql)).all()]
+
+        def refresh() -> dict[str, Any]:
+            client = cast(LsegClient, FakeJoiner())
+            prices = load_lseg(engine, start=START, end=END, since=since, client=client)
+            return {"lseg": prices, "estimates": refresh_estimates(engine, today=today, client=client)}
+
+        assert load_lseg(engine, start=START, end="2024-03-08", client=cast(LsegClient, FakeLseg()))["complete"]
+        first = cast(LsegClient, FakeEstimates())
+        assert load_estimates(engine, start=START, end="2024-02-29", today=today, client=first)["complete"]
+        with engine.begin() as c:  # a day passes: LSEG is asked again who the members are
+            c.execute(
+                sa.text("UPDATE ingest.batch SET source = REPLACE(source, :today, 'the day before')"),
+                {"today": dt.date.today().isoformat()},
+            )
+        day = "CONVERT(VARCHAR(10), {}, 23)".format
+        joiner = f"(SELECT entity_id FROM core.identifier WHERE id_type = 'RIC' AND value = '{JOINER}')"
+        first_bar = f"SELECT {day('MIN(trade_date)')} FROM equity.price_bar WHERE listing_id = {joiner}"
+        if cut_short:  # as every refresh did until 2026-12-27
+            with monkeypatch.context() as m:
+                m.setattr(ll, "joiner_rics", lambda *_, **__: [])
+                m.setattr(ll.LsegLoad, "_history_missing", lambda self, spans, since: spans.iloc[:0])
+                m.setattr(normalize, "closes_agree", lambda fresh, held: set(fresh["ric"]))
+                assert load_lseg(engine, start=START, end=END, since=since, client=cast(LsegClient, FakeJoiner()))[
+                    "complete"
+                ]
+            assert rows(first_bar) == [("2024-03-11",)]
+            assert run_checks(engine, [gate])[0].value == 1.0
+
+        refreshed = refresh()
+        assert refreshed["lseg"]["complete"] and refreshed["estimates"]["complete"]
+        assert refreshed["lseg"]["prices"]["asked_their_history"] == 1  # nobody else's
+        assert rows(first_bar) == [("2024-01-01",)]
+        assert run_checks(engine, [gate])[0].value == 0.0
+        spell = f"SELECT {day('start_date')}, end_date FROM equity.index_membership WHERE listing_id = {joiner}"
+        assert rows(spell) == [(JOINED, None)]
+        assert rows(f"SELECT {day('ex_date')} FROM equity.corporate_action WHERE listing_id = {joiner}") == [
+            ("2024-02-09",)
+        ]
+        counted = f"SELECT {day('as_of_date')} FROM equity.share_count WHERE kind = 'outstanding' AND listing_id"
+        assert rows(f"{counted} = {joiner}") == [("2024-01-31",)]
+        # a refresh of the estimates has no start of its own: the joiner's reach back to the first day of a real build
+        months = f"SELECT DISTINCT {day('as_of_date')} FROM equity.estimate WHERE listing_id = {joiner} ORDER BY 1"
+        held = rows(months)
+        assert held[0] == ("2000-01-31",) and held[-1] == ("2024-02-29",)
+
+        changes = written(refresh())
+        assert changes[["inserted", "updated"]].to_numpy().sum() == 0, changes.to_string()
+
+
 #: The day the estimates load is "run": the window's month ends are then recent enough for revision counts to be asked
 #: (asked later, LSEG would answer the day's counts under their dates: ``load_estimates.revision_days``).
 LIVE = dt.date(2024, 3, 1)
@@ -459,6 +865,22 @@ def test_estimates_load_in_the_shares_of_their_date_and_resume(scratch: Engine) 
     assert again["complete"] and repeat.requests == 0
     written = [again[step][rows] for step, rows in zip(STEPS_E, ("estimates", "actuals", "revisions"), strict=True)]
     assert all(w["inserted"] == 0 and w["updated"] == 0 for w in written)  # read back, and nothing changed
+
+    # the refresh after the next month end stops part way: with some of its consensus stored, the month is not held
+    april = dt.date(2024, 4, 2)
+
+    def refresh(client: FakeEstimates) -> dict[str, Any]:
+        return refresh_estimates(scratch, today=april, client=cast(LsegClient, client))
+
+    assert not refresh(FakeEstimates(throttle_after=3))["complete"]
+    assert _count(scratch, "SELECT COUNT(*) FROM equity.estimate WHERE as_of_date = '2024-03-31'") > 0
+    assert newest_estimate(scratch) == dt.date(2024, 2, 29)
+    finished = refresh(FakeEstimates())
+    assert finished["complete"] and finished["revisions"]["revisions"]["inserted"] > 0
+    assert _count(scratch, "SELECT COUNT(*) FROM equity.estimate WHERE as_of_date = '2024-03-31'") == 5 * periods
+    assert newest_estimate(scratch) == dt.date(2024, 3, 31)
+    quiet = FakeEstimates()
+    assert "up_to_date" in refresh(quiet) and quiet.requests == 0
 
 
 def test_a_stopped_step_still_reports_what_it_did(scratch: Engine) -> None:
@@ -601,6 +1023,48 @@ class FakeLondon(FakeLseg):
         return pd.DataFrame(rows, columns=["Instrument", "Date", *fields_])
 
 
+class FakeLondonInDollars(FakeLondon):
+    """The investment trust trades in dollars."""
+
+    def get_data(
+        self, universe: Sequence[str], fields_: Sequence[str], params: dict[str, Any] | None = None
+    ) -> pd.DataFrame:
+        answer = super().get_data(universe, fields_, params)
+        column = {tuple(f.QUOTE_CURRENCY_FIELDS): "CF_CURR", tuple(f.PRICE_CURRENCY_FIELDS): "Currency"}
+        if (quoted := column.get(tuple(fields_))) is not None:
+            answer[quoted] = answer[quoted].mask(answer["Instrument"] == "TRST.L", "USD")
+        return answer
+
+
+def test_a_london_share_quoted_in_dollars_stays_so(tmp_path: Path) -> None:
+    with scratch_database(f"{SCRATCH}_dollars", tmp_path) as engine:
+
+        def load(since: dt.date | None = None) -> dict[str, Any]:
+            client = cast(LsegClient, FakeLondonInDollars())
+            return load_lseg(engine, start=START, end=END, since=since, client=client, market="UK")
+
+        def currencies() -> list[Any]:
+            query = (
+                "SELECT i.value, l.currency, MIN(p.currency), MAX(p.currency) FROM core.listing l "
+                "JOIN core.identifier i ON i.entity_type = 'listing' AND i.entity_id = l.listing_id "
+                "AND i.id_type = 'RIC' JOIN equity.price_bar p ON p.listing_id = l.listing_id "
+                "WHERE i.value IN ('TRST.L', 'MMM.L') GROUP BY i.value, l.currency ORDER BY 1"
+            )
+            with engine.connect() as c:
+                return [tuple(r) for r in c.execute(sa.text(query)).all()]
+
+        assert load()["complete"]
+        assert currencies() == [("MMM.L", "GBX", "GBX", "GBX"), ("TRST.L", "USD", "USD", "USD")]
+        with engine.begin() as c:  # as every refresh left it until 2026-12-27, its prices saying otherwise
+            c.execute(sa.text("UPDATE core.listing SET currency = 'GBX' WHERE currency = 'USD'"))
+        gate = by_name("wrong_listing_facts")
+        assert run_checks(engine, [gate])[0].value == 1.0
+        assert load(dt.date(2024, 3, 1))["complete"]
+        assert currencies()[1] == ("TRST.L", "USD", "USD", "USD") and run_checks(engine, [gate])[0].value == 0.0
+        changes = written(load(dt.date(2024, 3, 1)))
+        assert changes[["inserted", "updated"]].to_numpy().sum() == 0, changes.to_string()
+
+
 class FakeLondonEstimates(FakeEstimates, FakeLondon):
     """London's estimate requests: asked in pounds, for London's RICs only."""
 
@@ -704,7 +1168,14 @@ def test_london_loads_beside_new_york_without_touching_it(scratch: Engine) -> No
 
 # ---------------------------------------------------------------- India
 IN_LISTED = {"RELI.NS": "INE002A01018", "INFY.NS": "INE009A01021", "ASPN.NS": "INE021A01026"}
-IN_RETIRED = {"HDFC.NS^B24": "INE001A01036", "ASPO.NS^A24": "INE021A01018", "OLDX.NS^A07": "INE999Z01011"}
+#: JB Chemicals: retired in 2026, and LSEG gives no company value for it - only the Nifty 500's files name it a member
+IN_RETIRED = {
+    "HDFC.NS^B24": "INE001A01036",
+    "ASPO.NS^A24": "INE021A01018",
+    "OLDX.NS^A07": "INE999Z01011",
+    "JBCH.NS^G26": "INE572A01036",
+}
+IN_NO_VALUE = {"OLDX.NS^A07", "JBCH.NS^G26"}
 IN_TICKERS = {"RELI.NS": "RELIANCE", "INFY.NS": "INFY", "ASPN.NS": "ASIANPAINT"}
 #: Asian Paints under an older RIC, until a symbol change that coincided with its face-value split (a new ISIN)
 IN_LIFE = {
@@ -715,7 +1186,15 @@ IN_LIFE = {
 IN_HISTORY_START = "2023-06-01"  # half a year of prices before the start: the rule needs 126 trading days
 IN_BONUS = ("RELI.NS", "2024-02-15")  # a 1:1 bonus issue: the official close halves
 IN_LEVELS = {".NIFTY100", ".NIMI150", ".NISM250", ".NIF500TRI", ".NIFTY500"}
-IN_PERMID = {"RELI.NS": 1, "INFY.NS": 2, "ASPN.NS": 3, "ASPO.NS^A24": 3, "HDFC.NS^B24": 4, "OLDX.NS^A07": 5}
+IN_PERMID = {
+    "RELI.NS": 1,
+    "INFY.NS": 2,
+    "ASPN.NS": 3,
+    "ASPO.NS^A24": 3,
+    "HDFC.NS^B24": 4,
+    "OLDX.NS^A07": 5,
+    "JBCH.NS^G26": 6,
+}
 
 
 class FakeIndia(FakeLseg):
@@ -778,7 +1257,7 @@ class FakeIndia(FakeLseg):
                 {"Instrument": r, "Company Market Cap": 1e12 * (1 + sum(map(ord, r)) % 7), "Date": d}
                 for r in rics
                 for d in ends
-                if r != "OLDX.NS^A07" and d <= pd.Timestamp(IN_LIFE.get(r, ("", END))[1]) + pd.offsets.MonthEnd(0)
+                if r not in IN_NO_VALUE and d <= pd.Timestamp(IN_LIFE.get(r, ("", END))[1]) + pd.offsets.MonthEnd(0)
             ]
             return pd.DataFrame(rows, columns=["Instrument", "Company Market Cap", "Date"])
         if fields_ == f.INSTRUMENT_FIELDS:
@@ -809,9 +1288,10 @@ class FakeIndia(FakeLseg):
             self._count()
             history = pd.DataFrame(
                 {
-                    "Instrument": ["ASPN.NS", "ASPN.NS", "RELI.NS"],
-                    "ISIN": ["INE021A01018", "INE021A01026", "INE002A01018"],
-                    "Date": ["1998-08-04", "2024-01-11", "1995-01-02"],
+                    # INFY once under RELI's ISIN of today, as LSEG says of National Standard and Protean: two shares
+                    "Instrument": ["ASPN.NS", "ASPN.NS", "RELI.NS", "INFY.NS", "INFY.NS"],
+                    "ISIN": ["INE021A01018", "INE021A01026", "INE002A01018", "INE002A01018", "INE009A01021"],
+                    "Date": ["1998-08-04", "2024-01-11", "1995-01-02", "2014-06-26", "2015-02-10"],
                 }
             )
             return history[history["Instrument"].isin(rics)]
@@ -893,7 +1373,8 @@ def test_india_loads_beside_new_york_and_london_without_touching_them(
     held = _count(scratch, others), _count(scratch, "SELECT COUNT(*) FROM equity.price_bar")
     done = load_lseg(scratch, start=START, end=END, client=cast(LsegClient, FakeIndia()), market="IN")
     assert done["complete"], done
-    assert done["discover"]["candidates"] == 5  # every RIC with a value: the ETF, the auction book and OLDX are not
+    # every RIC with a value: the ETF, the auction book, OLDX and JB Chemicals are not
+    assert done["discover"]["candidates"] == 5
     assert done["universe_after_prices"]["requests"] == 0 and done["actions_after_shares"]["requests"] == 0
     with scratch.connect() as c:
 
@@ -982,6 +1463,33 @@ def test_india_loads_beside_new_york_and_london_without_touching_them(
     assert written(twice)[["inserted", "updated"]].to_numpy().sum() == 0, written(twice).to_string()
 
     _quality_rules_take_india(scratch)
+    _nse_lists_the_nifty_500(scratch, monkeypatch)
+    _the_database_alone_is_enough(scratch, since)
+
+
+def _the_database_alone_is_enough(scratch: Engine, since: dt.date) -> None:
+    """With the raw zone gone (a database handed over by itself) loads, refreshes and NSE's replay read its files from
+    the database: nothing is asked again and nothing changes.
+    """
+    india: dict[str, Any] = {"start": START, "end": END, "since": since, "market": "IN"}
+    first = load_lseg(scratch, client=cast(LsegClient, FakeIndia(adjusted=["RELI.NS"])), **india)  # NSE's member too
+    assert first["complete"], first
+    raw = get_settings().raw_dir
+    before = {p.relative_to(raw): p.read_bytes() for p in raw.rglob("*") if p.is_file()}
+    shutil.rmtree(raw)
+    files = "every batch's raw file is in the raw zone or the database"
+    assert audit(scratch).set_index("rule").loc[files, "ok"]  # not lost: the database has every one
+    clients = {"US": FakeLseg(), "UK": FakeLondon(), "IN": FakeIndia(adjusted=["RELI.NS"])}
+    for market, client in clients.items():
+        done = load_lseg(scratch, start=START, end=END, client=cast(LsegClient, client), market=market)
+        assert done["complete"] and client.requests == 0, (market, done)
+        assert written(done)[["inserted", "updated"]].to_numpy().sum() == 0, written(done).to_string()
+    refreshed = load_lseg(scratch, client=cast(LsegClient, clients["IN"]), **india)
+    assert refreshed["complete"] and clients["IN"].requests == 0, refreshed
+    replayed = ln.NseLoad(scratch, cast(Any, FakeNse())).members().as_dict()
+    assert replayed["memberships_written"] == 0 and replayed["memberships_deleted"] == 0
+    after = {p.relative_to(raw): p.read_bytes() for p in raw.rglob("*") if p.is_file()}
+    assert after and all(before[name] == content for name, content in after.items())  # the files as they were landed
 
 
 def _quality_rules_take_india(scratch: Engine) -> None:
@@ -1004,6 +1512,20 @@ def _quality_rules_take_india(scratch: Engine) -> None:
             )
         )
     assert run_checks(scratch, [by_name("in_unexplained_moves")])[0].value == 1.0
+    assert (
+        run_checks(scratch, [by_name("in_two_live_codes")])[0].value == 0.0
+    )  # a retired code beside a live one is not
+    with scratch.begin() as c:  # one more live code on INFY's listing, as National Standard's was on Protean's
+        c.execute(
+            sa.text(
+                "INSERT INTO core.identifier (entity_type, entity_id, id_type, value, market, valid_from, vendor_id, "
+                "batch_id) SELECT entity_type, entity_id, id_type, 'NATI.NS', market, valid_from, vendor_id, batch_id "
+                "FROM core.identifier WHERE entity_type = 'listing' AND id_type = 'RIC' AND value = 'INFY.NS'"
+            )
+        )
+    assert run_checks(scratch, [by_name("in_two_live_codes")])[0].value == 1.0
+    with scratch.begin() as c:
+        c.execute(sa.text("DELETE FROM core.identifier WHERE id_type = 'RIC' AND value = 'NATI.NS'"))
     weekend, units = (
         "no bars on a weekend (India's: only in a session its shares and index levels traded)",
         "units are shares or the currency of an index's accounts",
@@ -1039,3 +1561,136 @@ def _quality_rules_take_india(scratch: Engine) -> None:
 def rows_of(engine: Engine, sql: str) -> list[Any]:
     with engine.connect() as c:
         return [tuple(r) for r in c.execute(sa.text(sql)).all()]
+
+
+# ---------------------------------------------------------------- NSE's Nifty 500
+#: the Nifty 500 of the India fixture: its change file misses Asian Paints' inclusion (a list shows it), HDFC leaves
+#: at its merger, and JB Chemicals - a member LSEG's screen cannot see - leaves by a press release
+NSE_CHANGES = pd.DataFrame(
+    [
+        ("2023-06-01", "in", "Reliance Industries Ltd."),
+        ("2023-06-01", "in", "Infosys Ltd."),
+        ("2023-06-01", "in", "Housing Development Finance Corporation Ltd."),
+        ("2023-06-01", "in", "J.B. Chemicals & Pharmaceuticals Ltd."),
+        ("2024-02-12", "out", "Housing Development Finance Corporation Ltd.-Merged"),
+    ],
+    columns=["effective_date", "change", "name"],
+).assign(effective_date=lambda f: pd.to_datetime(f["effective_date"]))
+NSE_LIST = (
+    "Company Name,Industry,Symbol,Series,ISIN Code\n"
+    "Reliance Industries Ltd.,Oil,RELIANCE,EQ,INE002A01018\n"
+    "Infosys Ltd.,IT,INFY,EQ,INE009A01021\n"
+    "Asian Paints Ltd.,Paints,ASIANPAINT,EQ,INE021A01026\n"
+    "Housing Development Finance Corporation Ltd.,Finance,HDFC,EQ,INE001A01036\n"
+    "J.B. Chemicals & Pharmaceuticals Ltd.,Pharma,JBCHEPHARM,EQ,INE572A01036\n"
+)
+NSE_MONTH = (
+    "Date,Index Name,Symbol,Security Name,Industry,Close Price,Index MCap(Rs. Crores),Weightage(%)\n"
+    "29-02-2024,NIFTY 500,RELIANCE,Reliance Industries Ltd.,Oil,2000,1,1\n"
+    "29-02-2024,NIFTY 500,INFY,Infosys Ltd.,IT,1500,1,1\n"
+    "29-02-2024,NIFTY 500,ASIANPAINT,Asian Paints Ltd.,Paints,3000,1,1\n"
+    "29-02-2024,NIFTY 500,JBCHEPHARM,J.B. Chemicals & Pharmaceuticals Ltd.,Pharma,2500,1,1\n"
+)
+NSE_RELEASE = """%PDF-fake
+PRESS RELEASE
+Replacements in Indices
+1) Nifty 500
+The following company is being excluded:
+Sr. No. Company Name Symbol
+1 J.B. Chemicals & Pharmaceuticals Ltd. JBCHEPHARM
+These changes shall become effective from March 15, 2024 (close of March 14, 2024).
+About NSE Indices Limited:"""
+
+
+NSE_FILES = {
+    nse_client.CHANGE_FILE_URL: b"the change file (read by the test's own parser: it cannot write an .xls)",
+    nse_client.LIST_URL: ("\n".join(NSE_LIST.splitlines()[:4]) + "\n").encode(),  # today's: the first three
+    nse_client.SYMBOL_CHANGES_URL: b"NAME OF THE COMPANY,OLD SYMBOL,NEW SYMBOL,EFFECTIVE DATE\n"
+    b"X,OLDSYM,NEWSYM,01-JAN-2010\n",
+    nse_client.NAME_CHANGES_URL: b"SYMBOL,OLD NAME,NEW NAME,EFFECTIVE DATE\nNEWSYM,Old X,New X,01-JAN-2010\n",
+    nse_client.EQUITY_LIST_URL: b"SYMBOL,NAME OF COMPANY,SERIES,DATE OF LISTING,ISIN NUMBER\n"
+    b"INFY,Infosys Limited,EQ,08-FEB-1995,INE009A01021\n",
+    nse_client.PRESS_PAGE_URL: b"""<div class="pressItem" data-date="Mar 01, 2024"><p>Mar 01, 2024</p>
+        <a href='/Press_Release/ind_prs01032024.pdf'>Replacements in Indices</a></div>""",
+    nse_client.PRESS_URL.format(path="/Press_Release/ind_prs01032024.pdf"): NSE_RELEASE.encode(),
+}
+
+
+class FakeNse:
+    """NSE's files and the Internet Archive's copy of its list, for :data:`NSE_CHANGES`."""
+
+    def __init__(self) -> None:
+        self.asked: list[str] = []
+
+    def get(self, url: str, params: dict[str, Any] | None = None) -> bytes:
+        self.asked.append(url)
+        if url == nse_client.MONTHLY_URL.format(month="Feb2024"):
+            body = io.BytesIO()
+            with zipfile.ZipFile(body, "w") as z:
+                z.writestr("cnx500_Feb2024.csv", NSE_MONTH)
+            return body.getvalue()
+        return NSE_FILES.get(url, b"")
+
+    def archived(self, address: str) -> list[tuple[str, str]]:
+        self.asked.append(f"archive: {address}")
+        return [("20240115000000", address)] if address == nse_client.LIST_ADDRESSES[0] else []
+
+    def archived_copy(self, timestamp: str, original: str) -> bytes:
+        self.asked.append(f"copy: {timestamp} {original}")
+        return NSE_LIST.encode()
+
+
+def _nse_lists_the_nifty_500(scratch: Engine, monkeypatch: pytest.MonkeyPatch) -> None:
+    """NSE's files become the Nifty 500's memberships of the India fixture's listings, and the members LSEG's screen
+    missed become India candidates, then members, once loaded; a rerun asks for no file it holds and writes nothing.
+    """
+    monkeypatch.setattr(ln, "MONTHS", ("2024-02", "2024-02"))
+    monkeypatch.setattr(nse_norm, "change_file", lambda content: NSE_CHANGES)  # an .xls the test cannot write
+    monkeypatch.setattr(nse_norm, "press_text", lambda content: content.decode().split("\n", 1)[1])
+    nse = FakeNse()
+    first = ln.NseLoad(scratch, cast(Any, nse)).run().as_dict()
+    assert first["landed"] == {
+        "change_file": 1,
+        "current_list": 1,
+        "symbol_changes": 1,
+        "name_changes": 1,
+        "equity_list": 1,
+        "press_page": 1,
+        "monthly_list": 1,
+        "press_release": 1,
+        "archived_list": 1,
+    }, first
+    assert first["list_differences"] == 1  # Asian Paints, on the list's date: no look-ahead
+    held = """SELECT r.value, m.start_date, m.end_date FROM equity.index_membership m
+        JOIN equity.index_definition d ON d.index_id = m.index_id JOIN core.vendor v ON v.vendor_id = m.vendor_id
+        JOIN core.identifier r ON r.entity_id = m.listing_id AND r.entity_type = 'listing' AND r.id_type = 'RIC'
+        AND CHARINDEX('^A24', r.value) = 0 WHERE d.code = 'NIFTY500' AND v.vendor_code = 'nse' ORDER BY r.value"""
+    nifty = rows_of(scratch, held)
+    assert nifty == [
+        ("ASPN.NS", dt.date(2024, 1, 15), None),  # the line trading on the list's day: the new ISIN's
+        ("HDFC.NS^B24", dt.date(2023, 6, 1), dt.date(2024, 2, 12)),  # NSE's date (its last trade was the 9th)
+        ("INFY.NS", dt.date(2023, 6, 1), None),
+        ("RELI.NS", dt.date(2023, 6, 1), None),
+    ], nifty
+    assert first["member_rics"] == 1  # JB Chemicals, by the ISIN NSE's list pairs with its symbol
+
+    # the India load takes the member as a candidate whatever its company value; the next replay holds it
+    again = load_lseg(scratch, start=START, end=END, client=cast(LsegClient, FakeIndia()), market="IN")
+    assert again["complete"] and again["universe"]["candidates"] == 6, again
+    unread = """SELECT b.dataset FROM ingest.batch b JOIN core.vendor v ON v.vendor_id = b.vendor_id
+        WHERE v.vendor_code = 'nse' AND b.status = 'landed'"""
+    assert rows_of(scratch, unread) == []  # every file read, the members named read by the India load (audit lineage)
+    repeat = FakeNse()
+    later = ln.NseLoad(scratch, cast(Any, repeat)).run().as_dict()
+    assert later["landed"] == {} and later["member_rics"] == 0
+    assert not any("copy:" in a or "Press_Release" in a or "indices_data" in a for a in repeat.asked)  # fetched once
+    assert ("JBCH.NS^G26", dt.date(2023, 6, 1), dt.date(2024, 3, 15)) in rows_of(scratch, held)
+    tiers = rows_of(
+        scratch,
+        "SELECT d.code, COUNT(DISTINCT m.listing_id) FROM equity.index_membership m JOIN equity.index_definition d "
+        "ON d.index_id = m.index_id JOIN core.vendor v ON v.vendor_id = m.vendor_id "
+        "WHERE v.vendor_code = 'repository' AND d.code LIKE 'N500%' GROUP BY d.code",
+    )
+    assert tiers == [("N500LARGE", 5)], tiers  # five companies (Asian Paints on two lines): all among the 100 largest
+    third = ln.NseLoad(scratch, cast(Any, FakeNse())).members().as_dict()
+    assert third["memberships_written"] == 0 and third["memberships_deleted"] == 0 and third["tier_written"] == 0

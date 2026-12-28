@@ -6,7 +6,7 @@ import pytest
 
 from equity_research.data import schema
 from research_core.data.db import schema as core_schema
-from research_core.data.db.upsert import check_fits, coerce_to_table, python_value, records
+from research_core.data.db.upsert import check_fits, coerce_to_table, python_value, records, stacked
 
 
 def test_missing_values_become_none_and_scalars_become_python() -> None:
@@ -34,3 +34,16 @@ def test_a_value_wider_than_its_column_is_named_before_anything_is_sent() -> Non
     with pytest.raises(ValueError, match=r"equity.filing\.fiscal_year holds -32768\.\.32767: 43101"):
         check_fits(coerce_to_table(pd.DataFrame({"fiscal_year": [2021, 43101]}), schema.filing), schema.filing)
     check_fits(pd.DataFrame({"period_type": ["YTD", None], "issuer_id": [2**31 - 1, 1]}), schema.financial_fact)
+
+
+@pytest.mark.filterwarnings("error::FutureWarning")
+def test_a_column_a_part_knows_nothing_of_does_not_decide_its_type() -> None:
+    dividends = pd.DataFrame({"ric": ["A"], "ex_date": [pd.Timestamp("2024-02-01")], "amount": [0.5]})
+    splits = pd.DataFrame({"ric": ["B"], "ex_date": [pd.Timestamp("2024-03-01")], "ratio": [2.0], "amount": [None]})
+    rows = stacked([dividends, splits])
+    assert list(rows.columns) == ["ric", "ex_date", "amount", "ratio"]
+    assert rows["amount"].dtype == rows["ratio"].dtype == float
+    assert records(rows, ["ric", "amount", "ratio"]) == [("A", 0.5, None), ("B", None, 2.0)]
+    # a column nobody fills stays, empty; an empty part says nothing; empty parts alone keep the first one's columns
+    assert records(stacked([splits, dividends.iloc[:0]]), ["amount"]) == [(None,)]
+    assert list(stacked([dividends.iloc[:0], splits.iloc[:0]]).columns) == ["ric", "ex_date", "amount"]

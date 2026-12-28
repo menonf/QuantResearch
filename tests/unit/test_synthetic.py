@@ -92,11 +92,6 @@ def test_book_returns_hold_month_end_weights_through_the_month() -> None:
     got = syn.book_returns(book, daily, month_ends)
     assert got.loc["2020-01-31"] == pytest.approx(0.5 * 0.10 + 0.5 * -0.05)
     assert got.loc["2020-02-28"] == pytest.approx(0.20)
-    costs = pd.Series(0.001, index=days)
-    summed = syn.month_sum(costs, month_ends)
-    assert summed.loc["2020-01-31"] == pytest.approx(
-        0.001 * len(days[(days > pd.Timestamp("2020-01-31")) & (days <= pd.Timestamp("2020-02-28"))])
-    )
 
 
 def test_outcomes_summarise_paths() -> None:

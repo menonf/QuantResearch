@@ -13,7 +13,7 @@ import pandas as pd
 #: Exchange suffix -> ISO 10383 market code. ``L`` is the London Stock Exchange (``VOD.L``): its tickers are not the
 #: US ones (``AAL.L`` is Anglo American), so a listing's market decides which vendors' tickers can name it. ``NS`` is
 #: India's National Stock Exchange (``RELI.NS``), ``BO`` the Bombay Stock Exchange - named so that no Indian RIC is
-#: ever taken for a US one (a listing without a market belongs to the US load).
+#: ever taken for a US one (a listing without a market belongs to the US load). ``TXS`` is the Texas Stock Exchange.
 EXCHANGE_MIC = {
     "N": "XNYS",
     "OQ": "XNAS",
@@ -22,6 +22,7 @@ EXCHANGE_MIC = {
     "P": "ARCX",
     "K": "BATS",
     "Z": "BATS",
+    "TXS": "TXSE",
     "L": "XLON",
     "NS": "XNSE",
     "BO": "XBOM",

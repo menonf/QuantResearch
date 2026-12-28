@@ -2,6 +2,8 @@
 
     performance(net)                                  # CAGR, volatility, Sharpe, worst drawdown
     active_performance(net, benchmark)                # beta, alpha, active return, tracking error, information ratio
+    relative_growth(net, benchmark)                   # how far ahead of the benchmark the book is, day by day
+    active_t(net, benchmark)                          # is the mean monthly difference more than noise?
     capture(net, benchmark)                           # how much of the benchmark's rising and falling months it took
     periods_against(net, benchmark, "2025-01-01")     # the same before and from a boundary (a hold-out's first day)
     decile_returns(score, returns, members)           # what each tenth of a score went on to earn
@@ -37,6 +39,12 @@ def performance(returns: pd.Series, *, periods_per_year: int = TRADING_DAYS) -> 
     }
 
 
+def mean_t(values: pd.Series) -> float:
+    """The t-statistic of the mean of ``values``: the mean over its standard error (missing under two values)."""
+    spread = float(values.std()) if len(values) > 1 else 0.0
+    return float(values.mean() / spread * np.sqrt(len(values))) if spread > 0 else float("nan")
+
+
 def decile_returns(score: pd.DataFrame, returns: pd.DataFrame, members: pd.DataFrame) -> pd.DataFrame:
     """Per decile of ``score`` (1 worst, 10 best): the next period's return over the average member, a year.
 
@@ -60,7 +68,7 @@ def decile_returns(score: pd.DataFrame, returns: pd.DataFrame, members: pd.DataF
         x = (nxt.where(decile == k).mean(axis=1) - average).dropna()
         rows[k] = {
             "excess": float(x.mean() * per_year) if len(x) else float("nan"),
-            "t": float(x.mean() / x.std() * np.sqrt(len(x))) if len(x) > 1 and x.std() > 0 else float("nan"),
+            "t": mean_t(x),
         }
     return pd.DataFrame(rows).T.rename_axis("decile")
 
@@ -70,6 +78,29 @@ def monthly_pair(returns: pd.Series, benchmark: pd.Series) -> pd.DataFrame:
     both = pd.concat({"r": returns, "b": benchmark}, axis=1, sort=True).dropna()
     months = pd.DatetimeIndex(both.index).to_period("M")
     return (1.0 + both).groupby(months).prod() - 1.0
+
+
+def monthly_difference(returns: pd.Series, benchmark: pd.Series) -> pd.Series:
+    """The book's return less the benchmark's, each calendar month (:func:`monthly_pair`)."""
+    pair = monthly_pair(returns, benchmark)
+    return pair["r"] - pair["b"]
+
+
+def relative_growth(returns: pd.Series, benchmark: pd.Series) -> pd.Series:
+    """How far ahead of ``benchmark`` the book is since the first day both have a return: 0.10 = 10 % more wealth."""
+    both = pd.concat({"r": returns, "b": benchmark}, axis=1, sort=True).dropna()
+    return (1.0 + both["r"]).cumprod() / (1.0 + both["b"]).cumprod() - 1.0
+
+
+def active_t(returns: pd.Series, benchmark: pd.Series) -> float:
+    """The t-statistic of the mean monthly difference: about 2 or more is unlikely to be chance alone, for one test."""
+    return mean_t(monthly_difference(returns, benchmark))
+
+
+def own_t(returns: pd.Series) -> float:
+    """The t-statistic of the mean monthly return: what a book that holds no market is judged by."""
+    months = pd.DatetimeIndex(returns.index).to_period("M")
+    return mean_t((1 + returns).groupby(months).prod() - 1)
 
 
 def periods_against(
@@ -90,9 +121,7 @@ def periods_against(
     rows = {}
     for label, inside in (("before", returns.index < start), ("from", returns.index >= start)):
         r, b = returns[inside], benchmark.reindex(returns.index)[inside]
-        pair = monthly_pair(r, b)
-        diff = pair["r"] - pair["b"]
-        t = float(diff.mean() / (diff.std() / np.sqrt(len(diff)))) if len(diff) > 1 and diff.std() > 0 else float("nan")
+        diff = monthly_difference(r, b)
         own = performance(r, periods_per_year=periods_per_year)
         rows[f"{label} {start:%Y-%m-%d}"] = {
             "months": len(diff),
@@ -101,7 +130,7 @@ def periods_against(
             "max_drawdown": own["max_drawdown"],
             "benchmark_cagr": performance(b, periods_per_year=periods_per_year)["cagr"],
             **active_performance(r, b),
-            "active_t": t,
+            "active_t": mean_t(diff),
         }
     return pd.DataFrame.from_dict(rows, orient="index")
 

@@ -34,6 +34,7 @@ from equity_research.data import schema
 from equity_research.ingest.vendors.tiingo import VENDOR
 from equity_research.ingest.vendors.tiingo import normalize as norm
 from equity_research.ingest.vendors.tiingo.client import TiingoClient, TiingoThrottledError
+from equity_research.pipelines.probes import check
 from research_core.data import ops
 from research_core.data.db.schema import vendor_id
 from research_core.data.db.upsert import UpsertResult, upsert
@@ -241,13 +242,6 @@ def probe(client: TiingoClient | None = None) -> pd.DataFrame:
     """
     rows: list[dict[str, Any]] = []
 
-    def check(name: str, run: Any) -> None:
-        try:
-            ok, detail = run()
-        except Exception as exc:
-            ok, detail = False, f"{type(exc).__name__}: {exc}"[:300]
-        rows.append({"check": name, "ok": bool(ok), "detail": str(detail)[:300]})
-
     try:
         c = client or TiingoClient()
     except Exception as exc:
@@ -285,10 +279,10 @@ def probe(client: TiingoClient | None = None) -> pd.DataFrame:
         before, after = float(b[pd.Timestamp("2020-08-28")]), float(b[pd.Timestamp("2020-08-31")])
         return before > 400 and after < 150, f"close 2020-08-28 {before}, 2020-08-31 {after}"
 
-    check("supported tickers file", supported)
-    check("AAPL prices answered", fetch)
-    check("AAPL 2020 split read as 4-for-1", split)
-    check("AAPL dividend in the day's shares (0.82)", dividend)
-    check("closes unadjusted around the split", unadjusted)
+    check(rows, "supported tickers file", supported)
+    check(rows, "AAPL prices answered", fetch)
+    check(rows, "AAPL 2020 split read as 4-for-1", split)
+    check(rows, "AAPL dividend in the day's shares (0.82)", dividend)
+    check(rows, "closes unadjusted around the split", unadjusted)
     rows.append({"check": "requests used", "ok": True, "detail": str(c.requests_made)})
     return pd.DataFrame(rows)

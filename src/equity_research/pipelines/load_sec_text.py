@@ -127,8 +127,11 @@ def stage_indexes(engine: Engine, client: SecClient, ciks: Iterable[int], *, max
     unknown: list[int] = []
 
     def local(url: str, name: str, *, page: bool) -> Path | None:
-        """The index file to read: landed (fresh, or an older page), staged by an earlier run, or fetched now."""
-        if url in batch_ids and (page or fetched[url] >= cutoff):
+        """The index file to read: landed (fresh, or an older page), staged by an earlier run, or fetched now.
+
+        One landed whose file has gone is fetched again: the database does not keep the SEC's files.
+        """
+        if url in batch_ids and (page or fetched[url] >= cutoff) and (raw_dir / paths[url]).exists():
             return raw_dir / paths[url]
         target = staging / name
         if target.exists() and (page or pd.Timestamp(dt.datetime.fromtimestamp(target.stat().st_mtime)) >= cutoff):
@@ -252,20 +255,76 @@ def _annual_documents(conn: Connection, since: str, issuers: Sequence[int] | Non
     return frame
 
 
+def _measured(conn: Connection) -> set[tuple[int, str]]:
+    """``(issuer_id, filing_ref)`` of every report whose words are measured."""
+    t = schema.text_measure
+    rows = conn.execute(
+        sa.select(t.c.issuer_id, t.c.filing_ref)
+        .where(t.c.method == text.LM_METHOD, t.c.section == "all", t.c.measure == "words")
+        .distinct()
+    )
+    return {(int(i), str(f)) for i, f in rows}
+
+
+def _toned(conn: Connection) -> set[tuple[int, str]]:
+    """``(issuer_id, filing_ref)`` of every report whose tone is scored."""
+    t = schema.text_measure
+    rows = conn.execute(sa.select(t.c.issuer_id, t.c.filing_ref).where(t.c.method == TONE_METHOD).distinct())
+    return {(int(i), str(f)) for i, f in rows}
+
+
+def _without(reports: pd.DataFrame, done: set[tuple[int, str]]) -> pd.Series:
+    """Which of ``reports`` are not in ``done`` (a mask)."""
+    pairs = zip(reports["issuer_id"], reports["filing_ref"], strict=True)
+    return pd.Series([(int(i), str(f)) not in done for i, f in pairs], index=reports.index, dtype=bool)
+
+
 def stage_annual_reports(
-    engine: Engine, client: SecClient, *, since: str = "2003-01-01", issuers: Sequence[int] | None = None
+    engine: Engine,
+    client: SecClient,
+    *,
+    since: str = "2003-01-01",
+    issuers: Sequence[int] | None = None,
+    tone: bool = False,
 ) -> tuple[dict[str, Path], dict[str, int]]:
     """Download every annual report not yet landed, with no writes.
 
     Returns ``{request: staged file}`` and how many were downloaded, already landed and missing at EDGAR.
+
+    A landed report whose file has gone (a raw zone not handed over with its database, which does not keep the SEC's
+    files) is downloaded again only when it is about to be read: its company has a report to measure, as a company's
+    reports are measured together, or - with ``tone`` - its own tone is not scored.
     """
+    raw_dir = get_settings().raw_dir
     with engine.connect() as conn:
         wanted = _annual_documents(conn, since, issuers)
         have = landed(conn, ANNUAL_DATASET)
+        unmeasured, untoned = _without(wanted, _measured(conn)), _without(wanted, _toned(conn))
     # A combined report (a parent and its subsidiary) is one filing under two CIKs: it is fetched and landed once.
     done = set(wanted.loc[wanted["url"].isin(have.index), "filing_ref"])
     todo = wanted[~wanted["filing_ref"].isin(done)].drop_duplicates("filing_ref")
     log.info("SEC annual reports: %d wanted, %d to fetch", len(wanted), len(todo))
+    staged = _download_reports(client, todo)
+    counts = {"landed": len(staged), "already": len(done), "missing": len(todo) - len(staged)}
+    # only a report we have or have just fetched can be measured: one EDGAR lacks asks for nothing more
+    readable = wanted["filing_ref"].isin(done | set(todo.loc[todo["url"].isin(staged), "filing_ref"]))
+    needed = wanted["issuer_id"].isin(wanted.loc[readable & unmeasured, "issuer_id"])
+    if tone:
+        needed |= untoned
+    # by filing, not by address: a combined report's file is needed under both companies, landed under one's address
+    files = _landed_by_filing(wanted, have)
+    to_read = files["filing_ref"].isin(wanted.loc[needed, "filing_ref"])
+    gone = files[to_read & ~files["raw_path"].map(lambda p: (raw_dir / str(p)).exists()).astype(bool)]
+    if len(gone):
+        log.info("SEC annual reports: %d landed before are gone from the raw zone - fetching them again", len(gone))
+        again = _download_reports(client, gone.rename(columns={"source": "url"}))
+        staged |= again
+        counts["again"] = len(again)
+    return staged, counts
+
+
+def _download_reports(client: SecClient, reports: pd.DataFrame) -> dict[str, Path]:
+    """Download ``reports`` (``url``, ``filing_ref``) to the staging folder: ``{request: file}``, less those missing."""
     staging = _staging(ANNUAL_DATASET)
 
     def fetch(url: str, filing_ref: str) -> Path | None:
@@ -284,17 +343,14 @@ def stage_annual_reports(
         return target
 
     staged: dict[str, Path] = {}
-    missing = 0
     with ThreadPoolExecutor(DOCUMENT_THREADS) as pool:
-        results = pool.map(fetch, todo["url"], todo["filing_ref"])
-        for n, (url, path) in enumerate(zip(todo["url"], results, strict=True), start=1):
-            if path is None:
-                missing += 1
-            else:
+        results = pool.map(fetch, reports["url"], reports["filing_ref"])
+        for n, (url, path) in enumerate(zip(reports["url"], results, strict=True), start=1):
+            if path is not None:
                 staged[str(url)] = path
             if n % 500 == 0:
-                log.info("SEC annual reports: %d / %d fetched", n, len(todo))
-    return staged, {"landed": len(staged), "already": len(done), "missing": missing}
+                log.info("SEC annual reports: %d / %d fetched", n, len(reports))
+    return staged
 
 
 def land_dictionary(engine: Engine) -> Batch:
@@ -340,9 +396,12 @@ def company_measures(reports: list[tuple[str, pd.Timestamp, str, int]]) -> list[
 
 
 def _landed_by_filing(reports: pd.DataFrame, have: pd.DataFrame) -> pd.DataFrame:
-    """Each filing's landed file, whichever of its CIKs' addresses it was fetched from: ``filing_ref``, batch, path."""
+    """Each filing's landed file, whichever of its CIKs' addresses it was fetched from.
+
+    ``filing_ref``, ``source`` (that address), ``batch_id``, ``raw_path``.
+    """
     found = reports[["filing_ref", "url"]].join(have[["batch_id", "raw_path"]], on="url", how="inner")
-    return found.drop(columns="url").drop_duplicates("filing_ref")
+    return found.rename(columns={"url": "source"}).drop_duplicates("filing_ref")
 
 
 def measure_reports(
@@ -358,18 +417,9 @@ def measure_reports(
     with engine.connect() as conn:
         reports = _annual_documents(conn, since, issuers)
         have = landed(conn, ANNUAL_DATASET)
-        t = schema.text_measure
-        done = pd.DataFrame(
-            conn.execute(
-                sa.select(t.c.issuer_id, t.c.filing_ref)
-                .where(t.c.method == text.LM_METHOD, t.c.section == "all", t.c.measure == "words")
-                .distinct()
-            ).fetchall(),
-            columns=["issuer_id", "filing_ref"],
-        )
+        measured = _measured(conn)
     reports = reports.merge(_landed_by_filing(reports, have), on="filing_ref", how="inner")
-    measured = set(zip(done["issuer_id"], done["filing_ref"], strict=True))
-    pending = {i for i, f in zip(reports["issuer_id"], reports["filing_ref"], strict=True) if (i, f) not in measured}
+    pending = set(reports.loc[_without(reports, measured), "issuer_id"])
     jobs = {
         int(str(i)): [
             (str(f), pd.Timestamp(str(at)), str(raw_dir / str(path)), int(b))
@@ -431,10 +481,10 @@ def load_sec_text(
         documents = load_documents(engine, links, land_indexes(engine, staged), since=since)
         report["documents"] = documents.__dict__
         run.finish(rows=documents.inserted, detail=dict(report))
-    reports, report["annual_reports"] = stage_annual_reports(engine, client, since=since, issuers=issuers)
+    reports, report["annual_reports"] = stage_annual_reports(engine, client, since=since, issuers=issuers, tone=tone)
     wake(engine)
     with ops.job("load_sec_text_measures", engine) as run:
-        _land_staged(engine, reports, ANNUAL_DATASET)
+        fetched = _land_staged(engine, reports, ANNUAL_DATASET)
         dictionary = land_dictionary(engine)
         measures = measure_reports(engine, dictionary, since=since, issuers=issuers, workers=workers)
         report["measures"] = measures.__dict__
@@ -444,9 +494,19 @@ def load_sec_text(
         wake(engine)
         with ops.job("load_sec_text_tone", engine) as run:
             written = write_tone(engine, scores)
+            _mark_read(engine, [b.batch_id for b in fetched.values()])
             report["tone"] = written.__dict__
             run.finish(rows=written.inserted, detail={"tone": written.__dict__})
     return report
+
+
+def _mark_read(engine: Engine, batch_ids: Sequence[int]) -> None:
+    """Record the reports a run fetched as read: one without an MD&A FinBERT can score leaves no row to show it was."""
+    b = core_schema.batch
+    with engine.begin() as conn:
+        for start in range(0, len(batch_ids), 1000):
+            some = batch_ids[start : start + 1000]
+            conn.execute(sa.update(b).where(b.c.batch_id.in_(some)).values(status="normalized"))
 
 
 #: FinBERT (Araci 2019, as ProsusAI publishes it on Hugging Face), pinned to one revision so a re-run scores alike.
@@ -523,18 +583,9 @@ def score_tone(
     with engine.connect() as conn:
         reports = _annual_documents(conn, since, issuers)
         have = landed(conn, ANNUAL_DATASET)
-        t = schema.text_measure
-        done = pd.DataFrame(
-            conn.execute(
-                sa.select(t.c.issuer_id, t.c.filing_ref).where(t.c.method == TONE_METHOD).distinct()
-            ).fetchall(),
-            columns=["issuer_id", "filing_ref"],
-        )
+        toned = _toned(conn)
     reports = reports.merge(_landed_by_filing(reports, have), on="filing_ref", how="inner")
-    measured = set(zip(done["issuer_id"], done["filing_ref"], strict=True))
-    reports = reports[
-        [(i, f) not in measured for i, f in zip(reports["issuer_id"], reports["filing_ref"], strict=True)]
-    ]
+    reports = reports[_without(reports, toned)]
     # scores wait in a local checkpoint, written to the database at the end: hours of scoring keep no database awake,
     # and a run that stops resumes from the checkpoint
     checkpoint = _staging("tone") / f"{TONE_METHOD}.parquet"

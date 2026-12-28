@@ -640,7 +640,10 @@ def as_of(
             continue
         # only rows that move an issuer's latest period end forward can ever be "the latest known"
         col = col.sort_values(["issuer_id", "known_at", "period_end"])
-        col = col[col["period_end"] >= col.groupby("issuer_id")["period_end"].cummax()].sort_values("known_at")
+        col = col[col["period_end"] >= col.groupby("issuer_id")["period_end"].cummax()]
+        # stable: a company that lists publishes years of accounts at one moment, and of rows known together the
+        # as-of match takes the last - which must stay the latest period, not whichever an unstable sort left there
+        col = col.sort_values("known_at", kind="stable")
         hit = pd.merge_asof(grid, col, left_on="date", right_on="known_at", by="issuer_id", allow_exact_matches=False)
         stale = hit["period_end"] < hit["date"] - pd.Timedelta(days=max_age_days)
         columns[name] = hit["value"].where(~stale).to_numpy()

@@ -57,7 +57,7 @@ def instant() -> sa.types.TypeEngine[dt.datetime]:
     return cast("sa.types.TypeEngine[dt.datetime]", mssql.DATETIME2(precision=0))  # type: ignore[no-untyped-call]
 
 
-#: ``{vendor_code: (vendor_id, name)}`` - fixed ids, seeded by the first migration; a new vendor is a new migration.
+#: ``{vendor_code: (vendor_id, name)}`` - fixed ids, seeded by the migrations (the first, then one per new vendor).
 VENDORS: dict[str, tuple[int, str]] = {
     "refinitiv": (1, "LSEG / Refinitiv"),
     "sec": (2, "SEC EDGAR (XBRL company facts)"),
@@ -70,6 +70,7 @@ VENDORS: dict[str, tuple[int, str]] = {
     "repository": (9, "Corrections kept in this repository"),
     "ice": (10, "ICE Data Indices (bond index constituent files)"),
     "fred": (11, "FRED, Federal Reserve Bank of St. Louis"),
+    "nse": (12, "NSE Indices (index constituent files)"),  # migration 0003
 }
 
 
@@ -164,6 +165,16 @@ batch = sa.Table(
     sa.Column("code_version", sa.String(40), nullable=True),
     sa.CheckConstraint(one_of("status", ("landed", "normalized", "failed", "superseded")), name="status"),
     sa.UniqueConstraint("checksum", "dataset"),
+    schema="ingest",
+)
+
+#: The landed files themselves, so that a database alone can be loaded into further (:mod:`research_core.data.raw_store`
+#: says which are kept here); a batch without a row here has its file in the raw zone only.
+raw_file = sa.Table(
+    "raw_file",
+    metadata,
+    sa.Column("batch_id", sa.Integer, sa.ForeignKey("ingest.batch.batch_id"), primary_key=True, autoincrement=False),
+    sa.Column("content", sa.LargeBinary, nullable=False),  # the file's bytes: its sha256 is the batch's checksum
     schema="ingest",
 )
 

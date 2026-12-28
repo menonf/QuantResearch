@@ -9,6 +9,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from equity_research import regression
+from equity_research.analytics.dashboard import FACTOR_BOOKS
 from equity_research.strategies import markets as mk
 from equity_research.strategies.factor_strategy import StrategyConfig
 from equity_research.strategies.garp import GarpConfig
@@ -18,13 +20,13 @@ from research_core.engine.backtest import BacktestResult
 def test_each_market_runs_the_same_settings_on_its_own_universe() -> None:
     us = mk.headline_configs("US")
     assert list(us) == [
-        "3.1 multi-factor long-only",
-        "3.2 + earnings surprise",
-        "3.3 learned value",
-        "3.4 long-short",
+        "3.1 index tilt",
+        "3.2 multi-factor",
+        "3.3 multi-factor + earnings surprise",
         mk.GARP,
-        "3.6 QGARP",
-        "3.7 revised long-only",
+        "3.5 QGARP",
+        "3.6 long-short",
+        "3.7 multi-factor + learned value",
     ]
     for market, universe in mk.MARKETS.items():
         configs = mk.headline_configs(market)
@@ -39,8 +41,16 @@ def test_each_market_runs_the_same_settings_on_its_own_universe() -> None:
             assert replace(config, universe="SP1500") == us[name]  # nothing else changes
 
 
+def test_each_book_is_named_against_what_it_is_measured_by() -> None:
+    us, india = mk.full_configs("US"), mk.full_configs("India")
+    assert mk.benchmark_name(us["3.2 multi-factor"], "US") == "SPTM"
+    assert mk.benchmark_name(us["3.1 index tilt"], "US") == "the cap-weighted universe"
+    assert mk.benchmark_name(us[mk.GARP], "US") == "SPY"  # its own, not the market's
+    assert mk.benchmark_name(india[mk.GARP], "India") == "Nifty 500 TR"
+
+
 def test_the_learned_score_replaces_value_and_trains_from_the_first_year() -> None:
-    learned = mk.headline_configs("India")["3.3 learned value"]
+    learned = mk.headline_configs("India")["3.7 multi-factor + learned value"]
     assert isinstance(learned, StrategyConfig)
     assert dict(learned.factors) == {"ml_value": 1.0, "quality": 1.0, "momentum": 1.0, "low_vol": 1.0, "issuance": 1.0}
     assert learned.train_from == mk.TRAIN
@@ -68,9 +78,9 @@ def _run(days: pd.DatetimeIndex, active: float, run_id: int) -> _Run:
 
 def test_the_table_measures_each_run_against_its_own_market() -> None:
     days = pd.bdate_range("2004-01-01", periods=504)
-    results = {("3.4 long-short", "US"): _run(days, 0.0002, 1), ("3.4 long-short", "India"): _run(days, -0.0002, 2)}
+    results = {("3.6 long-short", "US"): _run(days, 0.0002, 1), ("3.6 long-short", "India"): _run(days, -0.0002, 2)}
     table = mk.comparison_table(results).set_index("market")
-    run = results["3.4 long-short", "US"]
+    run = results["3.6 long-short", "US"]
     assert run.benchmark is not None
     monthly = (1 + pd.concat({"r": run.backtest.net, "b": run.benchmark}, axis=1)).groupby(days.to_period("M")).prod()
     diff = monthly["r"] - monthly["b"]
@@ -121,8 +131,15 @@ def test_the_hold_out_is_measured_from_its_first_day_alone() -> None:
     net = run.benchmark + np.where(later, -0.0005, 0.0005)  # ahead of the index in 2024, behind it in 2025
     costs = pd.Series(np.where(later, 0.0002, 0.0001), index=days)
     run = replace(run, backtest=replace(run.backtest, net=net, costs=costs))
-    whole = mk.comparison_table({("3.1 multi-factor long-only", "US"): run}).iloc[0]
-    held = mk.comparison_table({("3.1 multi-factor long-only", "US"): run}, since="2025-01-01").iloc[0]
+    whole = mk.comparison_table({("3.2 multi-factor", "US"): run}).iloc[0]
+    held = mk.comparison_table({("3.2 multi-factor", "US"): run}, since="2025-01-01").iloc[0]
     assert whole["sharpe"] == 0.5  # the registry's measures, over the whole run
     assert held["active_return"] < 0 and held["active_t"] < 0  # the hold-out's own days
     assert held["costs"] == pytest.approx(0.0002 * 252, rel=0.02) and held["trials"] == 3
+
+
+def test_the_regression_check_reruns_only_families_a_notebook_registers() -> None:
+    """A family no notebook registers has no run in a new database, and the check would stop there."""
+    registered = {config.family for config in mk.headline_configs("US").values()}
+    registered |= {config.family for config in FACTOR_BOOKS.values()}  # notebook 4.1's books
+    assert set(regression.FAMILIES) == registered

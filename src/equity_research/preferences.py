@@ -7,9 +7,10 @@ The one place a vendor is chosen: research, notebooks and the refresh read it fr
 
 from __future__ import annotations
 
-import os
 from dataclasses import dataclass
 from functools import lru_cache
+
+from research_core.settings import setting
 
 
 @dataclass(frozen=True)
@@ -22,8 +23,9 @@ class VendorPreferences:
 
     prices: tuple[str, ...] = ("refinitiv",)
     benchmarks: tuple[str, ...] = ("yahoo", "refinitiv")
-    #: index members: LSEG's, then the repository's - the indices our own rule derives (India's), which no vendor has
-    members: tuple[str, ...] = ("refinitiv", "repository")
+    #: index members: LSEG's, NSE's own (the Nifty 500, from its files), then the repository's - the indices our own
+    #: rules derive (India's 500, the Nifty 500's cost tiers), which no vendor has. Each index has one vendor's rows.
+    members: tuple[str, ...] = ("refinitiv", "nse", "repository")
     #: each company's accounts from the first that has them; a later one only for periods before the first's start
     #: (the SEC's machine-readable accounts begin in 2009-2011; LSEG's reach back to 2000)
     fundamentals: tuple[str, ...] = ("sec", "refinitiv")
@@ -46,7 +48,7 @@ class VendorPreferences:
 
 
 def _codes(env: str, default: tuple[str, ...]) -> tuple[str, ...]:
-    value = os.environ.get(env)
+    value = setting(env)
     return tuple(v.strip() for v in value.split(",") if v.strip()) if value else default
 
 

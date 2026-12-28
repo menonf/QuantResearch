@@ -19,7 +19,9 @@ import pandas as pd
 from matplotlib.axes import Axes
 from matplotlib.figure import Figure
 from matplotlib.projections.polar import PolarAxes
-from matplotlib.ticker import FuncFormatter, PercentFormatter
+from matplotlib.ticker import FuncFormatter, MultipleLocator, NullFormatter, PercentFormatter
+
+from research_core.data.calendars import TRADING_DAYS
 
 #: Categorical colours, assigned in this order (validated for colour-blind separation on the light surface).
 SERIES = ("#2a78d6", "#eb6834", "#1baf7a", "#eda100")
@@ -28,6 +30,8 @@ TEXT = "#0b0b0b"
 TEXT_SECONDARY = "#52514e"
 GRID = "#e4e3df"
 NEGATIVE = "#e34948"
+#: The fifths of a ranking, best to worst: an order, not identities, so two hues that pale towards a grey middle.
+FIFTHS = ("#1f5fb4", "#7fb2ee", "#8f8e8a", "#f0a09a", "#c02f2f")
 
 
 def style() -> None:
@@ -174,6 +178,77 @@ def yearly_bars(table: pd.DataFrame, title: str, *, subtitle: str | None = None)
     return fig
 
 
+def fifths(
+    daily: pd.DataFrame, title: str, *, subtitle: str | None = None, periods_per_year: int = TRADING_DAYS
+) -> Figure:
+    """Whether a ranking sorts: each fifth's growth relative to the average member's, over time and a year.
+
+    ``daily``: returns, the five fifths best first, then the average member
+    (:func:`~research_core.engine.quantiles.quantile_returns_daily`). On the left a fan that opens in order from top to
+    bottom is a score that works, and its shape says when; on the right the same as growth a year, where the steps
+    should run down from left to right.
+    """
+    names, average = [str(c) for c in daily.columns[:-1]], daily.columns[-1]
+    if len(names) != len(FIFTHS):
+        raise ValueError(f"the chart draws {len(FIFTHS)} fifths and the average member, not {len(names)}")
+    wealth = (1 + daily.dropna()).cumprod()
+    relative = wealth[names].div(wealth[average], axis=0)
+    growth_a_year = wealth.iloc[-1] ** (periods_per_year / len(wealth)) - 1
+    fig, (fan, bars) = plt.subplots(1, 2, figsize=(11, 4.4), width_ratios=(2.2, 1))
+    fan.set_title(title, pad=22 if subtitle else 10)
+    if subtitle:
+        fan.text(0, 1.02, subtitle, transform=fan.transAxes, color=TEXT_SECONDARY, fontsize=9.5, va="bottom")
+    bars.text(0, 1.02, "Growth a year over the average", transform=bars.transAxes, color=TEXT_SECONDARY, fontsize=9.5)
+    for i, name in enumerate(names):
+        fan.plot(relative.index, relative[name], color=FIFTHS[i])
+        value = float(growth_a_year[name] - growth_a_year[average])
+        bars.bar(i, value, color=FIFTHS[i], width=0.72, zorder=2)
+        bars.annotate(
+            f"{value:+.1%}",
+            (i, value),
+            xytext=(0, 4 if value >= 0 else -4),
+            textcoords="offset points",
+            ha="center",
+            va="bottom" if value >= 0 else "top",
+            fontsize=9,
+            color=TEXT,
+        )
+    fan.axhline(1, color=TEXT_SECONDARY, linewidth=0.8, linestyle=(0, (4, 3)))
+    fan.set_yscale("log")
+    low, high = float(relative.min().min()) * 0.85, float(relative.max().max()) * 1.15
+    fan.set_yticks([v for v in (0.02, 0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20) if low <= v <= high])
+    fan.yaxis.set_major_formatter(FuncFormatter(lambda v, _: f"{v:g}x"))
+    fan.yaxis.set_minor_formatter(NullFormatter())
+    fan.set_xlim(relative.index[0], relative.index[-1] + (relative.index[-1] - relative.index[0]) * 0.17)
+    bars.axhline(0, color=TEXT_SECONDARY, linewidth=0.8)
+    bars.set_xticks(range(len(names)), names)
+    bars.yaxis.set_major_locator(MultipleLocator(0.05))
+    bars.yaxis.set_major_formatter(PercentFormatter(1.0, decimals=0))
+    bars.margins(y=0.15)
+    fig.tight_layout()
+    _apart(fan, {name: relative[name] for name in names}, "x")
+    return fig
+
+
+def _apart(ax: Axes, lines: Mapping[str, pd.Series], unit: str, *, size: float = 9) -> None:
+    """End labels moved up just enough not to overlap, lowest first (needs the axis' final limits)."""
+    ax.figure.canvas.draw()  # the limits are set lazily: draw, then read where each value falls
+    height = {name: float(ax.transData.transform((0, float(s.iloc[-1])))[1]) for name, s in lines.items()}
+    gap, floor = size * 1.25 * ax.figure.dpi / 72, -np.inf
+    for name in sorted(height, key=height.__getitem__):
+        floor = max(height[name], floor + gap)
+        s = lines[name]
+        ax.annotate(
+            f"{name}  {float(s.iloc[-1]):.2f}{unit}",
+            (s.index[-1], float(ax.transData.inverted().transform((0, floor))[1])),
+            xytext=(6, 0),
+            textcoords="offset points",
+            va="center",
+            fontsize=size,
+            color=TEXT,
+        )
+
+
 def ranked_bars(
     values: pd.Series,
     title: str,
@@ -184,12 +259,19 @@ def ranked_bars(
 ) -> Figure:
     """Horizontal bars, largest at the top, each labelled with its value.
 
-    ``reference``: a named value drawn as a dashed line across the bars (a benchmark's return, say).
+    ``reference``: a named value drawn as a dashed line across the bars (a benchmark's return, say). Values that all
+    print as zero are drawn as zeros on a scale of one percent (or one), not as bars of rounding noise.
     """
     s = values.sort_values()
+    nothing = bool((s.abs() < (0.0005 if percent else 0.005)).all())
+    if nothing:
+        s = pd.Series(0.0, index=values.index).sort_index(ascending=False)
     fig, ax = _figure(title, subtitle, height=max(2.5, 0.32 * len(s) + 1.2))
     colors = [SERIES[0] if v >= 0 else NEGATIVE for v in s.to_numpy()]
     ax.barh([str(i) for i in s.index], s.to_numpy(), color=colors, height=0.7)
+    if nothing:
+        edge = 0.01 if percent else 1.0
+        ax.set(xlim=(-edge, edge), xticks=[-edge, 0.0, edge])
     ax.grid(axis="y", visible=False)
     ax.grid(axis="x", visible=True)
     for y, v in enumerate(s.to_numpy()):

@@ -33,6 +33,7 @@ from research_core.data.db.upsert import records
 log = logging.getLogger(__name__)
 
 CHUNK_ROWS = 100_000
+CHUNK_FILES = 20  # rows at a time of a table holding files (``ingest.raw_file``): some are 18 MB each
 
 
 class CopyRefusedError(RuntimeError):
@@ -66,9 +67,22 @@ def _rows(conn: Connection, t: sa.Table) -> int:
     return int(conn.execute(sa.text(f"SELECT COUNT_BIG(*) FROM {_name(t)}")).scalar_one())
 
 
+def _holds_files(t: sa.Table) -> bool:
+    return any(isinstance(c.type, sa.LargeBinary) for c in t.columns)
+
+
 def fingerprint(conn: Connection, t: sa.Table) -> tuple[int, int]:
-    """``(rows, checksum)`` of a table over every column - equal on two servers when the contents are equal."""
-    row = conn.execute(sa.text(f"SELECT COUNT_BIG(*), CHECKSUM_AGG(BINARY_CHECKSUM(*)) FROM {_name(t)}")).one()
+    """``(rows, checksum)`` of a table over every column - equal on two servers when the contents are equal.
+
+    A file counts by its sha256: ``BINARY_CHECKSUM`` does not promise to read all of a long value.
+    """
+    every = "*"
+    if _holds_files(t):
+        every = ", ".join(
+            f"HASHBYTES('SHA2_256', [{c.name}])" if isinstance(c.type, sa.LargeBinary) else f"[{c.name}]"
+            for c in t.columns
+        )
+    row = conn.execute(sa.text(f"SELECT COUNT_BIG(*), CHECKSUM_AGG(BINARY_CHECKSUM({every})) FROM {_name(t)}")).one()
     return int(row[0]), int(row[1] or 0)
 
 
@@ -103,13 +117,15 @@ def _copy_table(source: Engine, target: Engine, t: sa.Table) -> None:
     insert = f"INSERT INTO {_name(t)} ({col_list}) VALUES ({', '.join('?' for _ in cols)})"
     identity = any(c.identity is not None for c in t.columns)
     with source.connect() as s:
-        for chunk in pd.read_sql_query(sa.select(t), s, chunksize=CHUNK_ROWS):
+        # a file's rows go few at a time and one by one: the fast path reserves the longest value's room for every row
+        files = _holds_files(t)
+        for chunk in pd.read_sql_query(sa.select(t), s, chunksize=CHUNK_FILES if files else CHUNK_ROWS):
             if chunk.empty:
                 continue
             with target.begin() as conn:
                 raw: Any = conn.connection.dbapi_connection
                 cursor = raw.cursor()
-                cursor.fast_executemany = True
+                cursor.fast_executemany = not files
                 if identity:
                     cursor.execute(f"SET IDENTITY_INSERT {_name(t)} ON")
                 cursor.executemany(insert, records(chunk, cols))

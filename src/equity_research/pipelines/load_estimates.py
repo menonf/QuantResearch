@@ -23,7 +23,9 @@ put back into the shares of its own date with LSEG's splits from ``equity.corpor
 
 The load ends at the last month end before today (:func:`last_month_end`): consensus is monthly, and a fixed end keeps
 every request's description the same all month, so a load resumed on another day reads back what it landed instead of
-paying for it again. :func:`refresh_estimates` asks only once a new month end has passed - ~400 requests a month.
+paying for it again. :func:`refresh_estimates` asks only once a new month end has passed - ~400 requests a month -
+except for the shares that joined an index since: their whole history at once (~20 requests a market, read back after).
+A month end counts as held once its revision counts, the last step, are stored: a stopped one is taken up again.
 
 Landing and resuming are ``load_lseg``'s: every request is landed under a description of what was asked, and a
 request landed before is read back, not asked again - so a load stopped by LSEG's daily limit (or by a request that
@@ -47,7 +49,8 @@ from equity_research.ingest.vendors.refinitiv import VENDOR, rics
 from equity_research.ingest.vendors.refinitiv import fields as f
 from equity_research.ingest.vendors.refinitiv import normalize as norm
 from equity_research.ingest.vendors.refinitiv.client import LsegClient, RunawayRequestError, ThrottledError
-from equity_research.pipelines.load_lseg import MARKETS, START, LsegLoad, StepReport, buckets, market_rics
+from equity_research.pipelines.load_lseg import MARKETS, START, LsegLoad, StepReport, joiner_rics, market_rics
+from equity_research.pipelines.probes import ask_lseg
 from research_core.data import ops
 from research_core.data.db import schema as core_schema
 from research_core.data.db.schema import vendor_id
@@ -137,12 +140,12 @@ class EstimatesLoad(LsegLoad):
     def consensus(self, since: dt.date | None = None, report: StepReport | None = None) -> StepReport:
         """Monthly consensus snapshots of every measure and forecast period."""
         report = report or StepReport()  # the caller's, so work done before a stop is still reported
-        window = {"SDate": (since or pd.Timestamp(self.start).date()).isoformat(), "EDate": self.end, **self.currency()}
-        splits, ids, equities = self.splits(), self.listing_ids(), self.equities()
+        splits, ids, asks = self.splits(), self.listing_ids(), self.asks(BUCKETS, since)
         for measure, periods in f.ESTIMATE_PERIODS.items():
             for period in periods:
-                params = {**window, **f.MONTHLY_HISTORY, "Period": period}
-                for chunk in buckets(equities, BUCKETS):
+                for chunk, first in asks:
+                    window = {"SDate": first, "EDate": self.end, **self.currency()}
+                    params = {**window, **f.MONTHLY_HISTORY, "Period": period}
                     batch_id, raw = self.fetch("estimates", chunk, f.consensus_fields(measure), params, report)
                     rows = self._listed(norm.consensus(raw).assign(measure=measure, period=period), CONSENSUS_KEY, ids)
                     if measure in f.PER_SHARE_MEASURES:
@@ -160,12 +163,11 @@ class EstimatesLoad(LsegLoad):
         """Each fiscal year's reported figure, per measure, and when it was reported."""
         report = report or StepReport()
         # a refresh asks the year before ``since`` too: a fiscal year is reported months after it ends
-        begin = (pd.Timestamp(since) - pd.DateOffset(years=1)).date() if since else pd.Timestamp(self.start).date()
-        params = {"SDate": begin.isoformat(), "EDate": self.end, **f.YEARLY_ACTUALS, **self.currency()}
         key = ["listing_id", "vendor_id", "measure", "period_end"]
-        splits, ids, equities = self.splits(), self.listing_ids(), self.equities()
+        splits, ids, asks = self.splits(), self.listing_ids(), self.asks(BUCKETS, since, years_before=1)
         for measure in f.ACTUAL_MEASURES:
-            for chunk in buckets(equities, BUCKETS):
+            for chunk, first in asks:
+                params = {"SDate": first, "EDate": self.end, **f.YEARLY_ACTUALS, **self.currency()}
                 batch_id, raw = self.fetch("estimate_actuals", chunk, f.actual_fields(measure), params, report)
                 rows = self._listed(norm.actuals(raw).assign(measure=measure), key, ids)
                 if measure in f.PER_SHARE_MEASURES:
@@ -186,7 +188,11 @@ class EstimatesLoad(LsegLoad):
         return out.assign(start_date=pd.to_datetime(out["start_date"]), end_date=pd.to_datetime(out["end_date"]))
 
     def revisions(self, since: dt.date | None = None, report: StepReport | None = None) -> StepReport:
-        """EPS revision counts at the month ends still live (:func:`revision_days`), a date at a time, members only."""
+        """EPS revision counts at the month ends still live (:func:`revision_days`), a date at a time, members only.
+
+        They are the last thing a load asks and a date's are stored together, so a month end that has them has all
+        the rest too: :func:`newest_estimate` goes by that.
+        """
         report = report or StepReport()
         start = (since or pd.Timestamp(self.start).date()).isoformat()
         days = revision_days(start, self.end, self.today or dt.date.today())
@@ -202,19 +208,20 @@ class EstimatesLoad(LsegLoad):
             d = pd.Timestamp(day)
             inside = spells[(spells["start_date"] <= d) & (spells["end_date"].isna() | (spells["end_date"] > d))]
             members = sorted({r for listing in inside["listing_id"] for r in ric_of.get(int(listing), [])})
+            answers: list[tuple[int, pd.DataFrame]] = []
             for period in f.REVISION_PERIODS:
                 for i in range(0, len(members), REVISION_CHUNK):
                     chunk = members[i : i + REVISION_CHUNK]
                     # one date only (SDate, no EDate / Frq): asked as a history these counts never answer
                     params = {"SDate": day, "Period": period}
                     batch_id, raw = self.fetch("estimate_revisions", chunk, f.REVISION_FIELDS, params, report)
-                    key = ["listing_id", "vendor_id", "measure", "period", "as_of_date"]
-                    rows = self._listed(norm.revisions(raw, day).assign(measure="eps", period=period), key, ids)
-                    with self.engine.begin() as conn:
-                        report.add(
-                            "revisions", upsert(conn, schema.estimate_revision, rows, key=key, batch_id=batch_id)
-                        )
-                        mark(conn, batch_id, "normalized")
+                    rows = norm.revisions(raw, day).assign(measure="eps", period=period)
+                    answers.append((batch_id, self._listed(rows, CONSENSUS_KEY, ids)))
+            with self.engine.begin() as conn:
+                for batch_id, rows in answers:
+                    counts = upsert(conn, schema.estimate_revision, rows, key=CONSENSUS_KEY, batch_id=batch_id)
+                    report.add("revisions", counts)
+                    mark(conn, batch_id, "normalized")
         return report
 
 
@@ -263,16 +270,21 @@ def load_estimates(
 
 
 def newest_estimate(engine: Engine, market: str = "US") -> dt.date | None:
-    """The newest consensus date held from LSEG for ``market``'s listings, or None for none."""
-    e = schema.estimate
+    """The newest month end held whole from LSEG for ``market``'s listings, or None for none.
+
+    A load that stopped part way has stored the month's consensus but not its revision counts, which come last
+    (:meth:`EstimatesLoad.revisions`): going by the consensus, the next refresh would take the month as done and never
+    ask for the rest.
+    """
+    r = schema.estimate_revision
     mine = set(market_rics(engine, MARKETS[market]).values())
     if not mine:
         return None
     with engine.connect() as conn:
         held = conn.execute(
-            sa.select(e.c.listing_id, sa.func.max(e.c.as_of_date))
-            .where(e.c.vendor_id == vendor_id(VENDOR))
-            .group_by(e.c.listing_id)
+            sa.select(r.c.listing_id, sa.func.max(r.c.as_of_date))
+            .where(r.c.vendor_id == vendor_id(VENDOR))
+            .group_by(r.c.listing_id)
         ).all()
     days = [d for listing, d in held if listing in mine and d is not None]
     return pd.Timestamp(max(days)).date() if days else None
@@ -281,15 +293,24 @@ def newest_estimate(engine: Engine, market: str = "US") -> dt.date | None:
 def refresh_estimates(
     engine: Engine, *, today: dt.date | None = None, client: LsegClient | None = None, market: str = "US"
 ) -> dict[str, Any]:
-    """The month ends since the newest consensus held (everything when there is none); nothing until a new one passed.
+    """The month ends since the newest one held whole (everything when there is none); nothing until a new one passed.
 
-    A daily refresh therefore costs nothing on most days and ~400 requests on the first run after a month end.
+    A daily refresh therefore costs nothing on most days and ~400 requests on the first run after a month end. A share
+    that joined an index lately is asked for its whole history without waiting for the month end (``since`` lies after
+    ``end`` then, so nobody else is asked: :meth:`~.load_lseg.LsegLoad.asks`).
     """
     end = last_month_end(today or dt.date.today())
     newest = newest_estimate(engine, market)
-    if newest is not None and newest >= end:
-        return {"complete": True, "stopped": None, "up_to_date": f"consensus held to {newest}; next after {end:%B}"}
     since = None if newest is None else newest + dt.timedelta(days=1)
+    if since is not None and since > end:
+        up_to_date = f"estimates held to {newest}; next after {end:%B}"
+        if not joiner_rics(engine, MARKETS[market], since):
+            return {"complete": True, "stopped": None, "up_to_date": up_to_date}
+        steps = ("consensus", "actuals")  # the revision counts of a past month end cannot be had any more
+        report = load_estimates(
+            engine, since=since, end=end.isoformat(), steps=steps, client=client, market=market, today=today
+        )
+        return {**report, "up_to_date": f"{up_to_date}; the shares that joined an index lately were asked"}
     return load_estimates(engine, since=since, end=end.isoformat(), client=client, market=market, today=today)
 
 
@@ -329,25 +350,4 @@ def probe(client: LsegClient | None = None) -> pd.DataFrame:
             ),
         )
     )
-    rows: list[dict[str, Any]] = []
-    stopped = False
-    for dataset, ask in tries:
-        if stopped:
-            rows.append({"dataset": dataset, "ok": False, "rows": 0, "detail": "not tried: LSEG stopped answering"})
-            continue
-        try:
-            answer = ask()
-            rows.append(
-                {
-                    "dataset": dataset,
-                    "ok": len(answer) > 0,
-                    "rows": len(answer),
-                    "detail": "" if len(answer) else "no rows - check the fields",
-                }
-            )
-        except (ThrottledError, RunawayRequestError) as exc:
-            stopped = True
-            rows.append({"dataset": dataset, "ok": False, "rows": 0, "detail": str(exc)[:200]})
-        except Exception as exc:
-            rows.append({"dataset": dataset, "ok": False, "rows": 0, "detail": f"{type(exc).__name__}: {exc}"[:300]})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(ask_lseg(tries))

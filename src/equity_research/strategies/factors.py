@@ -239,7 +239,7 @@ def magic_formula(ratios: pd.DataFrame, members: pd.DataFrame | None = None) -> 
 def earnings_value(ratios: pd.DataFrame, members: pd.DataFrame | None = None) -> pd.DataFrame:
     """Mean z-score of the yields on what a business earns: EBIT/EV, earnings (1/PE) and free cash flow to EV.
 
-    :func:`value`'s book and sales yields are its two weakest parts (notebook 3.6's triage: earnings yields t ~3,
+    :func:`value`'s book and sales yields are its two weakest parts (notebook 3.5's triage: earnings yields t ~3,
     free-cash-flow and EBIT yields ~2.4, sales 0.7, book -0.2): a price against assets or revenue says little about
     what a share earns. A yield over a negative enterprise value is missing, not negative (``ratios``).
     """
@@ -256,9 +256,10 @@ def within_groups(
 ) -> pd.DataFrame:
     """Per date, each name's ``score`` z-scored among the members of its own group (``groups``: name -> sector).
 
-    Ranked across the whole universe, a cheap sector fills a value book (37 % banks in 3.1's first version): ranked
-    within sectors, the cheapest bank and the cheapest software house both score high. A name without a group, or in
-    a group with fewer than ``min_names`` scored members on the date, is ranked across the universe instead.
+    Ranked across the whole universe, a cheap sector fills a value book (37 % banks in the first multi-factor
+    book): ranked within sectors, the cheapest bank and the cheapest software house both score high. A name
+    without a group, or in a group with fewer than ``min_names`` scored members on the date, is ranked across the
+    universe instead.
     """
     whole = cross_sectional_z(score, members)
     out = whole.copy()

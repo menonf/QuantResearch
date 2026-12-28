@@ -100,6 +100,16 @@ def test_as_of_sees_only_what_was_published_before_the_date() -> None:
     assert pd.Timestamp("2023-06-01") not in revenue.dropna().index  # Q1 2022 is over 400 days old by then
 
 
+def test_years_of_accounts_published_together_answer_with_the_latest() -> None:
+    """A company that lists files several years at one moment; among them only the newest is what was known then."""
+    ends = pd.to_datetime([f"{y}-03-31" for y in range(2012, 2022)])
+    rows = [(i, end, float(end.year), pd.Timestamp("2021-10-22")) for i in range(40) for end in ends]
+    items = pd.DataFrame(rows, columns=["issuer_id", "period_end", "net_income", "known_at:net_income"])
+    items = items.set_index(["issuer_id", "period_end"])
+    panel = as_of(items, [pd.Timestamp("2021-12-22")])
+    assert (panel["net_income"] == 2021).all() and len(panel) == 40  # forty, as an unstable sort spares small tables
+
+
 def test_a_quarter_reported_again_with_another_start_counts_once() -> None:
     rows = [
         _f("shares_weighted_basic", "Q", "2021-07-01", "2021-09-30", 50, "2021-11-01"),

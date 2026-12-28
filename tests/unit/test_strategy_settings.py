@@ -1,4 +1,4 @@
-"""The settings added to the factor strategy after the review of notebooks 3.1-3.6 (docs/STRATEGY_REVIEW.md)."""
+"""The settings added to the factor strategy after the review of the strategies (docs/STRATEGY_REVIEW.md)."""
 
 import json
 from dataclasses import asdict, replace

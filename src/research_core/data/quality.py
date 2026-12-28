@@ -19,6 +19,9 @@ from sqlalchemy.engine import Engine
 
 from research_core.data.db import schema
 
+#: The ``fail`` of a check that only asks for a look: no value fails it, so it never stops a load.
+NEVER = math.inf
+
 
 class GateFailedError(RuntimeError):
     """A data-quality check failed."""
@@ -42,6 +45,12 @@ class Check:
             return "fail" if value < self.fail else "warn" if value < self.warn else "pass"
         return "fail" if value > self.fail else "warn" if value > self.warn else "pass"
 
+    @property
+    def threshold(self) -> str:
+        """The limits in words: ``warn >= 0.999, fail >= 0.99``."""
+        op = ">=" if self.higher_is_better else "<="
+        return f"warn {op} {self.warn:g}, " + ("never fails" if self.fail == NEVER else f"fail {op} {self.fail:g}")
+
 
 @dataclass(frozen=True)
 class CheckResult:
@@ -61,12 +70,10 @@ def run_checks(engine: Engine, checks: Sequence[Check], *, run_id: int | None = 
             raw = conn.execute(sa.text(c.sql)).scalar()
             value = float(raw) if raw is not None else float("nan")
             status = "fail" if math.isnan(value) else c.status(value)  # NaN: nothing to measure
-            op = ">=" if c.higher_is_better else "<="
-            threshold = f"warn {op} {c.warn}, fail {op} {c.fail}"
-            results.append(CheckResult(c.name, status, value, threshold))
+            results.append(CheckResult(c.name, status, value, c.threshold))
             conn.execute(
                 sa.insert(schema.check_result).values(
-                    run_id=run_id, check_name=c.name, status=status, value=f"{value:.6g}", threshold=threshold
+                    run_id=run_id, check_name=c.name, status=status, value=f"{value:.6g}", threshold=c.threshold
                 )
             )
     return results

@@ -6,17 +6,22 @@
   member, nor the FTSE 100, 250 and SmallCap). A replay leaves some in two: a leaver with no join event is dated a
   member since the window's start, and a joiner with no leave event a member until today. What a vendor's events and
   today's member list say is kept; a date the replay inferred gives way to it.
+* :func:`with_first_members`, :func:`without_undated_joins`, :func:`moves_events_miss`, :func:`with_moves` - the open
+  spells are today's member lists: a move the vendor's events lack is found by comparing the two, dated by the caller
+  from past lists (:func:`first_day`, tried on the index providers' :func:`review_days`) and written into the replay.
 * :func:`clip_to_first_trade` - no spell starts before the listing first traded. A vendor that replays today's
   members backwards dates a member with no join event to the start of its window: for a company that did not exist
   yet, the first day it traded is the earliest it can have joined.
 * :func:`rank_segments` / :func:`segment_spells` - indices no vendor supplies, derived by a size rule
   (:class:`RankRule`: India's top 100 / next 150 / next 250 by free-float value, monthly, with buffers) from the
   market's own prices and share counts, as membership spells.
+* :func:`tier_members` / :func:`within` - an index's members cut into cost tiers by size each month (the Nifty 500's
+  by our free-float value), the tiers' months kept to the days each stock was a member.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -82,8 +87,9 @@ def disjoint(
        joined after it left them (Enterprise Inns: FTSE 100 until 2008-09, then 250 until 2011-09, then SmallCap);
     2. an inferred open end moves to the earliest start of its other spells after its own start - it left when it
        joined them;
-    3. an inferred start against an inferred end - one move neither event dates (Computacenter, from the FTSE 250
-       in 2009 to the 100 it is in today) - meet halfway through their overlap, and the days are counted;
+    3. an inferred start against an inferred end - one move neither event dates - meet halfway through their overlap,
+       and the days are counted (a move to the index the share is in today is dated from lists instead:
+       :func:`without_undated_joins`);
     4. what is left (two events contradicting) goes to the index first in ``priority`` (0 first), and is counted.
 
     ``counts``: ``moved`` spells whose dates the events changed, ``halved`` and ``by_priority`` listing-days settled
@@ -206,6 +212,121 @@ def _minus(
     if te is not None and (e is None or te < e):
         out.append((te, e))
     return out
+
+
+def with_first_members(
+    rows: pd.DataFrame, origin: str | pd.Timestamp, first_members: set[tuple[int, int]]
+) -> pd.DataFrame:
+    """``rows`` with a spell since ``origin`` for each of ``first_members`` the replay has none for in that index.
+
+    ``first_members``: the ``(index_id, listing_id)`` in the first member lists ever landed. A replay starts from
+    today's lists, so a member since before the window that leaves with no event is in neither: its whole membership,
+    a quarter of a century, would be gone the day after.
+    """
+    held = set(zip(rows["index_id"].astype(int), rows["listing_id"].astype(int), strict=True))
+    lost = sorted(first_members - held)
+    if not lost:
+        return rows
+    dates = {"start_date": pd.Timestamp(origin), "end_date": pd.Timestamp("NaT")}
+    back = [rows.iloc[[0]].assign(index_id=index_id, listing_id=listing_id, **dates) for index_id, listing_id in lost]
+    return pd.concat([rows, *back], ignore_index=True)
+
+
+def without_undated_joins(
+    rows: pd.DataFrame, origin: str | pd.Timestamp, members_today: set[tuple[int, int]]
+) -> pd.DataFrame:
+    """``rows`` without the open spells of today's members that no event dates, where another index's is open too.
+
+    The share is in today's list and has no event there, so the replay has it a member since the window's start, while
+    the index it came from never saw it leave (C&C, of the FTSE 250 since 2019 and the SmallCap's today). Taken out,
+    the move is one the events miss (:func:`moves_events_miss`). Until 2026-12-27 it was put halfway: C&C's in 2023.
+    """
+    key = pd.Series(list(zip(rows["index_id"].astype(int), rows["listing_id"].astype(int), strict=True)), rows.index)
+    today = key.isin(members_today)
+    still = rows["end_date"].isna()
+    elsewhere = rows["listing_id"].isin(set(rows.loc[still & ~today, "listing_id"]))
+    undated = today & still & elsewhere & (pd.to_datetime(rows["start_date"]) <= pd.Timestamp(origin))
+    return rows[~undated].reset_index(drop=True)
+
+
+@dataclass(frozen=True)
+class Move:
+    """A share that today's member lists have in another index than the replayed events do."""
+
+    listing_id: int
+    left: int | None  # the index of its open spell; None: in none
+    joined: int | None  # the index whose list names it today; None: in none
+    since: pd.Timestamp  # the last day the events say anything of it: its open spell's start, else its last spell's end
+
+
+def moves_events_miss(rows: pd.DataFrame, members_today: set[tuple[int, int]], retired: set[int]) -> list[Move]:
+    """The shares whose replayed spells (:func:`disjoint`) do not end where today's lists have them.
+
+    ``members_today``: the ``(index_id, listing_id)`` in the lists. LSEG's events have nothing of the FTSE review of
+    June 2026: until 2026-12-27 seven London shares stayed members that no longer were, seven were missing and twelve
+    stood in the wrong index. ``retired`` listings are left out: their spells end at their last trade
+    (:func:`close_at_delisting`).
+    """
+    index_today = {listing_id: index_id for index_id, listing_id in members_today}
+    out = []
+    for key, group in rows.groupby("listing_id"):
+        listing_id = int(str(key))
+        now = index_today.get(listing_id)
+        still = group[group["end_date"].isna()]
+        was = int(still["index_id"].iloc[0]) if len(still) else None
+        if was == now or listing_id in retired:
+            continue
+        since = pd.Timestamp(still["start_date"].iloc[0] if len(still) else group["end_date"].max())
+        out.append(Move(listing_id, was, now, since))
+    return out
+
+
+def with_moves(rows: pd.DataFrame, moved: Sequence[tuple[Move, pd.Timestamp]]) -> pd.DataFrame:
+    """``rows`` with each :class:`Move` made on its day: the spell it left ended, one in the index it joined opened.
+
+    One that joined on the very day its last spell there ended never left: the two become one spell.
+    """
+    if not moved:
+        return rows
+    out = rows.assign(start_date=pd.to_datetime(rows["start_date"]), end_date=pd.to_datetime(rows["end_date"]))
+    joined = []
+    for move, day in moved:
+        out.loc[(out["listing_id"] == move.listing_id) & out["end_date"].isna(), "end_date"] = day
+        if move.joined is not None:
+            joined.append(
+                out.iloc[[0]].assign(
+                    index_id=move.joined, listing_id=move.listing_id, start_date=day, end_date=pd.Timestamp("NaT")
+                )
+            )
+    out = out[out["end_date"].isna() | (out["end_date"] > out["start_date"])]
+    return coalesce(pd.concat([out, *joined], ignore_index=True))
+
+
+def review_days(after: pd.Timestamp, until: pd.Timestamp) -> list[pd.Timestamp]:
+    """The days in ``(after, until]`` a quarterly review of the S&P and FTSE indices took effect.
+
+    Both take effect on the Monday after the third Friday of March, June, September and December.
+    """
+    months = pd.date_range(after.replace(day=1), until, freq="MS")
+    fridays = [m + pd.offsets.WeekOfMonth(week=2, weekday=4) for m in months if m.month % 3 == 0]
+    return [day for f in fridays if after < (day := f + pd.Timedelta(days=3)) <= until]
+
+
+def first_day(days: Sequence[pd.Timestamp], holds: Callable[[pd.Timestamp], bool]) -> pd.Timestamp | None:
+    """The first of ``days`` (ascending) from which ``holds`` is true to the last of them; None if not on the last.
+
+    ``holds`` may cost a request, so it is asked of few: backwards from the newest in doubling steps until it is not
+    true, then halfway between - a change at the last review takes two questions, one twenty years ago eight.
+    """
+    not_yet, held, step = -1, len(days), 1
+    while held - not_yet > 1:
+        i = max(len(days) - step, 0) if not_yet < 0 else (not_yet + held) // 2
+        step *= 2
+        if holds(days[i]):
+            held = i
+        else:
+            not_yet = i
+    return days[held] if held < len(days) else None
 
 
 def clip_to_first_trade(rows: pd.DataFrame, first_trade: pd.Series) -> tuple[pd.DataFrame, int]:
@@ -402,3 +523,71 @@ def segment_spells(assigned: pd.DataFrame, month_ends: Sequence[pd.Timestamp], l
     out["end_date"] = out["end_date"].where(~stop, last)
     out = out[out["end_date"].isna() | (out["end_date"] > out["start_date"])]
     return out.sort_values(["index", "listing_id", "start_date"]).reset_index(drop=True)
+
+
+def tier_members(
+    members: pd.DataFrame,
+    value: pd.DataFrame,
+    *,
+    month_ends: Sequence[pd.Timestamp],
+    tiers: Sequence[tuple[str, int | None]],
+) -> pd.DataFrame:
+    """``[date, listing_id, index, rank, value]``: an index's members cut into tiers by size at each month end.
+
+    ``members``: the index's spells ``[listing_id, start_date, end_date]`` (``end_date`` exclusive, NaT open);
+    ``value``: ``month end x listing_id``, each member's size that day (NaN unknown). At a month end the members are
+    those held at any time until the next month end - a stock joining mid-month needs its tier from the day it joins
+    - ranked by value, the largest first and an unknown value last; ``tiers`` (``(index code, members)``, the last's
+    ``None``: every member left) take them in turn. Pure ranking: no buffers, as a tier sets a cost, not a membership.
+    """
+    cols = ["date", "listing_id", "index", "rank", "value"]
+    ends = sorted(pd.Timestamp(m) for m in month_ends)
+    if members.empty or not ends:
+        return pd.DataFrame(columns=cols)
+    starts = pd.to_datetime(members["start_date"])
+    stops = pd.to_datetime(members["end_date"])
+    rows: list[pd.DataFrame] = []
+    for k, when in enumerate(ends):
+        upto = ends[k + 1] if k + 1 < len(ends) else when + pd.offsets.MonthEnd(1)
+        held = (starts <= upto + pd.Timedelta(days=1)) & (stops.isna() | (stops > when + pd.Timedelta(days=1)))
+        ids = sorted({int(i) for i in members.loc[held, "listing_id"]})
+        if not ids:
+            continue
+        size = value.reindex(index=[when], columns=ids).iloc[0] if when in value.index else pd.Series(np.nan, ids)
+        order = size.astype(float).rank(ascending=False, method="first", na_option="bottom").astype(int)
+        order = order.sort_values(kind="stable")
+        codes: list[str] = []
+        for code, count in tiers:
+            codes += [code] * (len(order) - len(codes) if count is None else min(count, len(order) - len(codes)))
+        rows.append(
+            pd.DataFrame(
+                {
+                    "date": when,
+                    "listing_id": order.index.astype(int),
+                    "index": codes[: len(order)],
+                    "rank": order.to_numpy(),
+                    "value": size.reindex(order.index).to_numpy(dtype=float),
+                }
+            )
+        )
+    return pd.concat(rows, ignore_index=True)[cols] if rows else pd.DataFrame(columns=cols)
+
+
+def within(spells: pd.DataFrame, bounds: pd.DataFrame) -> pd.DataFrame:
+    """``spells`` (``[index, listing_id, start_date, end_date]``) cut to the days ``bounds`` hold the same listing.
+
+    ``bounds``: ``[listing_id, start_date, end_date]`` - a tier's months kept to the days its stock was a member.
+    """
+    cols = ["index", "listing_id", "start_date", "end_date"]
+    if spells.empty or bounds.empty:
+        return pd.DataFrame(columns=cols)
+    far = pd.Timestamp("2262-01-01")
+    merged = spells.merge(bounds[["listing_id", "start_date", "end_date"]], on="listing_id", suffixes=("", "_b"))
+    lo = pd.concat([pd.to_datetime(merged["start_date"]), pd.to_datetime(merged["start_date_b"])], axis=1).max(axis=1)
+    a_end = pd.to_datetime(merged["end_date"]).fillna(far)
+    b_end = pd.to_datetime(merged["end_date_b"]).fillna(far)
+    hi = pd.concat([a_end, b_end], axis=1).min(axis=1)
+    out = pd.DataFrame({"index": merged["index"], "listing_id": merged["listing_id"], "start_date": lo, "end_date": hi})
+    out = out[out["end_date"] > out["start_date"]]
+    out["end_date"] = out["end_date"].where(out["end_date"] < far)
+    return out.sort_values(["index", "listing_id", "start_date"]).reset_index(drop=True)[cols]

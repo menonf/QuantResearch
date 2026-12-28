@@ -2,14 +2,21 @@ import numpy as np
 import pandas as pd
 
 from equity_research.ingest.membership import (
+    Move,
     RankRule,
     assign_segments,
     clip_to_first_trade,
     close_at_delisting,
     coalesce,
     disjoint,
+    first_day,
+    moves_events_miss,
     rank_segments,
+    review_days,
     segment_spells,
+    with_first_members,
+    with_moves,
+    without_undated_joins,
 )
 
 
@@ -98,6 +105,86 @@ def _dates(out: pd.DataFrame) -> list[tuple[int, str, str | None]]:
         (int(i), pd.Timestamp(s).date().isoformat(), None if missing(e) else pd.Timestamp(e).date().isoformat())
         for i, s, e in zip(out["index_id"], out["start_date"], out["end_date"], strict=True)
     ]
+
+
+def test_the_replay_ends_where_todays_lists_have_each_share() -> None:
+    day = pd.Timestamp
+    spells = pd.concat(
+        [
+            _in((FTSE250, "2020-03-23", None)).assign(listing_id=1),  # moved down with no event
+            _in((SMALLCAP, "2018-06-18", None)).assign(listing_id=2),  # left for no index
+            _in((SMALLCAP, "2010-06-21", "2026-04-17")).assign(listing_id=3),  # said to have left, and in the list
+            _in((FTSE100, "2017-09-18", None)).assign(listing_id=4),  # as the list has it
+            _in((SMALLCAP, "2017-09-18", None)).assign(listing_id=5),  # bought: its spell ends at its last trade
+        ],
+        ignore_index=True,
+    )
+    today = {(SMALLCAP, 1), (SMALLCAP, 3), (FTSE100, 4)}
+    moves = moves_events_miss(spells, today, retired={5})
+    assert moves == [
+        Move(1, FTSE250, SMALLCAP, day("2020-03-23")),
+        Move(2, SMALLCAP, None, day("2018-06-18")),
+        Move(3, None, SMALLCAP, day("2026-04-17")),
+    ]
+    out = with_moves(spells, list(zip(moves, [day("2026-06-22"), day("2026-06-22"), moves[2].since], strict=True)))
+    assert _dates(out[out["listing_id"] == 1]) == [
+        (FTSE250, "2020-03-23", "2026-06-22"),
+        (SMALLCAP, "2026-06-22", None),
+    ]
+    assert _dates(out[out["listing_id"] == 2]) == [(SMALLCAP, "2018-06-18", "2026-06-22")]
+    assert _dates(out[out["listing_id"] == 3]) == [(SMALLCAP, "2010-06-21", None)]  # it never left
+    assert not moves_events_miss(out, today, retired={5}) and len(out) == 6
+    assert with_moves(spells, []) is spells
+
+
+def test_a_member_today_with_no_event_does_not_hide_the_index_it_came_from() -> None:
+    # C&C: in the FTSE 250 since 2019 by the events, in the SmallCap's list today with no event there
+    spells = _in((FTSE250, "2019-12-23", None), (SMALLCAP, "2005-01-01", None))
+    left = without_undated_joins(spells, "2005-01-01", {(SMALLCAP, 7)})
+    assert _dates(left) == [(FTSE250, "2019-12-23", None)]
+    # one that has been in its only index all along keeps its spell, and so does one an event dates
+    alone = _in((SMALLCAP, "2005-01-01", None))
+    assert without_undated_joins(alone, "2005-01-01", {(SMALLCAP, 7)}).equals(alone)
+    dated = _in((FTSE100, "2023-09-18", None), (FTSE250, "2026-03-23", None))
+    assert len(without_undated_joins(dated, "2005-01-01", {(FTSE250, 7)})) == 2
+
+
+def test_a_member_since_the_start_that_leaves_unseen_keeps_its_history() -> None:
+    spells = _in((FTSE100, "2017-09-18", None))
+    out = with_first_members(spells, "2005-01-01", {(FTSE100, 7), (SMALLCAP, 8)})
+    assert _dates(out[out["listing_id"] == 8]) == [(SMALLCAP, "2005-01-01", None)] and len(out) == 2
+    assert with_first_members(spells, "2005-01-01", {(FTSE100, 7)}) is spells
+
+
+def test_the_reviews_take_effect_on_the_monday_after_the_third_friday() -> None:
+    day = pd.Timestamp
+    assert review_days(day("2026-03-23"), day("2026-12-27")) == [
+        day("2026-06-22"),
+        day("2026-09-21"),
+        day("2026-12-21"),
+    ]
+    assert review_days(day("2024-03-17"), day("2024-03-18")) == [day("2024-03-18")]  # the 1st was a Friday itself
+    assert review_days(day("2026-12-21"), day("2026-12-27")) == []
+
+
+def test_the_first_day_is_found_in_few_questions() -> None:
+    days = review_days(pd.Timestamp("2000-01-01"), pd.Timestamp("2026-12-27"))
+    asked: list[pd.Timestamp] = []
+
+    def since(first: pd.Timestamp) -> pd.Timestamp | None:
+        def holds(day: pd.Timestamp) -> bool:
+            asked.append(day)
+            return day >= first
+
+        asked.clear()
+        return first_day(days, holds)
+
+    assert len(days) == 108
+    assert since(days[-1]) == days[-1] and len(asked) == 2
+    assert since(days[0]) == days[0] and len(asked) == 8  # there from the start
+    assert since(days[61]) == days[61] and len(asked) <= 12
+    assert since(pd.Timestamp("2027-01-01")) is None and len(asked) == 1
+    assert first_day([], lambda d: True) is None
 
 
 def test_an_inferred_start_follows_the_other_indices_the_listing_left() -> None:

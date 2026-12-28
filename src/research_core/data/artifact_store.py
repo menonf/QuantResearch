@@ -7,7 +7,8 @@
 
 Labels, features, predictions and baselines take minutes to build and are used many times, so each is computed once
 per configuration and data version and kept under
-``data/<db name>/research/<asset class>/<kind>/<name>-<hash>.parquet`` - each asset class in a folder of its own:
+``data/<azure|local>/<db name>/research/<asset class>/<kind>/<name>-<hash>.parquet`` - each asset class in a folder of
+its own:
 
 1. **Key** - the hash is of the configuration, the data snapshot (the latest ``loaded_at`` the research cache has
    synced) and the store's ``method`` - the versions of how an asset class derives its numbers (the equity

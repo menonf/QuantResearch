@@ -2,7 +2,7 @@
 
 Notebook 3.1 measures each signal as the desk does: every month end its whole best bucket is bought afresh and
 averaged over the month that follows, the bonds that leave the index in that month left out, at no cost. Here the
-same scores are traded as a book one could hold, the way the equity strategies are (equity notebook 3.6, QGARP):
+same scores are traded as a book one could hold, the way the equity strategies are (equity notebook 3.5, QGARP):
 
     panel, signals = factor_model.score(bond_rows(cache, "H0A0", start, end), config)
     run = run_books(panel, signals, config, BookRules(), engine=engine, family=FAMILY, holdout=holdout)

@@ -3,38 +3,54 @@
     report = load_lseg(engine)                       # the whole history from START (several days within LSEG limits)
     report = load_lseg(engine, since=date(2026, 10, 1))   # a refresh: only what changed since then
     report = load_lseg(engine, market="UK")          # London: the FTSE 100, 250 and SmallCap (:data:`MARKETS`)
+    report = load_lseg(engine, market="IN")          # India: NSE's shares, the universe derived by our rule
 
 Steps, in dependency order (each later step needs the listings of the first):
 
 1. ``universe`` - today's members and every joiner / leaver of the S&P 500, 400 and 600 since ``start``; the
    listings - one per share line: RICs with the same ISIN are one security whose code changed
    (:func:`~equity_research.ingest.vendors.refinitiv.normalize.share_lines`), so they share a listing and its
-   history - their companies and codes (ISIN, CUSIP, SEDOL, ticker, every RIC), today's GICS sector; our indices
-   and universes (:mod:`equity_research.ingest.reference`); membership.
+   history, and a share that leaves the market keeps its own (:meth:`LsegLoad._follow_retired`) - their companies
+   and codes (ISIN, CUSIP, SEDOL, ticker, every RIC), today's GICS sector; our indices and universes
+   (:mod:`equity_research.ingest.reference`); membership, whose open spells are today's member lists
+   (:meth:`LsegLoad._as_listed_today`: LSEG's events miss whole reviews).
 2. ``prices`` - unadjusted daily closes and volumes, in 11-year windows (LSEG counts one request per RIC per
    window), for every listing from 400 days before it joined an index (momentum needs a year of history) until it
    left; index levels for the whole span. A refresh asks its few days by ``get_data`` instead: one request per
-   call of 50 RICs, where histories would cost one per RIC - ~30 requests a day rather than ~1,600. A build then
+   call of 50 RICs, where histories would cost one per RIC - ~50 requests a day rather than ~1,600; a share whose
+   closes no longer equal the stored ones (they come adjusted for a split or special dividend since) is asked by
+   history. A build then
    replays step 1 from the raw zone (no requests): only now are there first trades to start its spells on.
 3. ``actions`` - dividends; splits (confirmed by the price, else by the share count) and spin-offs. A build replays
    it after step 4 (no requests), when there are share counts to confirm a split by.
 4. ``shares`` - monthly share counts per share class, and the free float.
 5. ``statements`` - quarterly statements and the day each quarter was first announced.
-``fx`` (London) - after ``actions``: the daily exchange rates of every currency the market's dividends are declared
-   in, as ``fx`` listings (one unit of the currency, in US dollars) - research converts such dividends on their ex-date.
+``fx`` (London, India) - after ``actions``: the daily exchange rates of every currency the market's dividends are
+   declared in, as ``fx`` listings (one unit of the currency, in US dollars) - research converts such dividends on
+   their ex-date.
 ``quotes`` (London) - after ``shares``: each bar's currency: some lines change the currency they are quoted in, which
    LSEG's histories do not say (:func:`~.normalize.quote_currencies`); the share counts tell a consolidation LSEG has
    no action for from such a change.
 6. ``annuals`` - yearly statement items LSEG answers only one field at a time (cash flows, depreciation, inventories,
    unusual items, bank items: ``fields.ANNUAL_ITEMS``), dated by the fiscal year's announcement from step 5.
 
-A load covers one market (:class:`Market`): the US (the S&P indices) or London (the FTSE UK indices: official closes
-in pence, half-yearly statements as first reported in pounds, no ``annuals`` step - its statements carry those items).
+``discover`` (India) - before ``universe``: LSEG has no Indian index membership, so the listings come from a screen of
+   the exchange and a search of its retired RICs; the candidates are the largest companies at any month end.
+``members`` (India) - last: the universe derived from the prices, share counts and floats just loaded
+   (:func:`~equity_research.ingest.membership.rank_segments`), stored under vendor ``repository``.
+
+A refresh asks every share for its last weeks - and a share that has just joined an index for all a build would have
+asked it (:meth:`LsegLoad.asks`, :meth:`LsegLoad._history_missing`), so it is held like any other member.
+
+A load covers one market (:class:`Market`): the US (the S&P indices), London (the FTSE UK indices: official closes in
+pence, half-yearly statements as first reported in pounds) or India (NSE: official closes in rupees, quarters as first
+reported). Only the US has an ``annuals`` step: the others' statements carry those items.
 Each market's requests name only its own listings, so loading one never changes the other's request descriptions.
 
 Every request is landed in the raw zone under a description of exactly what was asked (dataset, fields, parameters,
 RICs). A request already landed is read back, not asked again - so after :class:`ThrottledError` (LSEG's daily
-limit), running the load again continues where it stopped.
+limit) or :class:`RunawayRequestError` (a request LSEG left unanswered twice), running the load again continues where
+it stopped. :mod:`~equity_research.pipelines.probe_lseg` asks first whether LSEG still answers what a load relies on.
 """
 
 from __future__ import annotations
@@ -43,6 +59,7 @@ import datetime as dt
 import hashlib
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -56,25 +73,38 @@ from equity_research.data import schema
 from equity_research.data.panels import latest_counts
 from equity_research.ingest.classification import record as record_classification
 from equity_research.ingest.membership import (
+    Move,
     clip_to_first_trade,
     close_at_delisting,
     coalesce,
     disjoint,
+    first_day,
+    moves_events_miss,
     rank_segments,
+    review_days,
     segment_spells,
+    with_first_members,
+    with_moves,
+    without_undated_joins,
 )
 from equity_research.ingest.reference import IN_RULE, INDEXES, RULE_VERSION, level_codes, write_reference
 from equity_research.ingest.vendors.refinitiv import VENDOR, rics
 from equity_research.ingest.vendors.refinitiv import fields as f
 from equity_research.ingest.vendors.refinitiv import normalize as norm
-from equity_research.ingest.vendors.refinitiv.client import LsegClient, RequestShapeError, ThrottledError
+from equity_research.ingest.vendors.refinitiv.client import (
+    LsegClient,
+    RequestShapeError,
+    RunawayRequestError,
+    ThrottledError,
+)
+from equity_research.quality.checks import CUT_SHORT
 from research_core.data import ops
 from research_core.data.calendars import rebalance_dates, trading_days
 from research_core.data.db import schema as core_schema
 from research_core.data.db.schema import vendor_id
-from research_core.data.db.upsert import UpsertResult, upsert
+from research_core.data.db.upsert import UpsertResult, stacked, upsert
 from research_core.data.identity import OPEN_START, add_identifiers, anchor_map, ensure_listings, merge_listings
-from research_core.data.raw_store import dataset_batches, find_batch, land_frame, mark, read_frame, status
+from research_core.data.raw_store import dataset_batches, find_batch, get_batch, land_frame, mark, read_frame, status
 
 log = logging.getLogger(__name__)
 
@@ -113,6 +143,14 @@ PRICE_CHUNK = 50
 #: Rows per company-value request (RICs x month ends): a build's ~4,800 RICs since 2000 in ~150 requests.
 CAP_ROWS = 10_000
 DONE_TOLERANCE_DAYS = 14
+#: How long after a share left the market a refresh still asks for its missing last weeks.
+LEFT_LATELY_DAYS = 100
+#: How long before a refresh's first day a share may have joined its first index and still be asked for its whole
+#: history. Not only once: a refresh that LSEG's limit stops half way must be able to finish the next day, and the
+#: whole set costs ~30 requests a day.
+JOINED_LATELY_DAYS = 100
+#: RICs per request of whole histories: as many as a share or statement bucket of a build holds.
+JOINER_CHUNK = 20
 #: Listings per query where a step reads its market's rows by listing: SQL Server takes at most 2,100 parameters a
 #: statement, and India's build has ~2,800 listings (its first members step stopped there, 2026-12-23).
 ID_CHUNK = 1_000
@@ -154,9 +192,6 @@ class Market:
     #: among the ``candidate_cut`` largest companies at some month end (the ``discover`` step); India
     discovery: bool = False
     candidate_cut: int = 0
-    #: a refresh's ``get_data`` closes are taken for a RIC only where they equal its stored closes (India's come
-    #: adjusted for capital changes after their day); a RIC whose do not is asked by history
-    verified_refresh: bool = False
     #: the one-day move a split the count alone confirms must make (``normalize.confirm_by_share_count``)
     split_jump: float = norm.JUMP
     #: the share of its ratio (logs) the price must move a split's way on the day that confirms it
@@ -223,7 +258,6 @@ IN = Market(
     split_days_after=3,
     discovery=True,
     candidate_cut=1200,
-    verified_refresh=True,
     split_jump=float(np.log(1.25)),  # a 1:1 bonus halves the price; NSE's daily band is 20 %
     split_confirm_share=0.5,  # with three days to look in, a flat day must not confirm a bonus (Tech Mahindra, 2015)
 )
@@ -328,6 +362,19 @@ def market_rics(engine: Engine, market: Market) -> dict[str, int]:
     return {r: i for r, i in every.items() if here(r, i)}
 
 
+def joiner_rics(engine: Engine, market: Market, since: dt.date, *, start: str = START) -> list[str]:
+    """Every RIC of ``market``'s shares whose first index membership began at most :data:`JOINED_LATELY_DAYS` before.
+
+    Before ``since``, or after it. A share an index already held on the load's first day did not join it.
+    """
+    m = schema.index_membership
+    with engine.connect() as conn:
+        began = conn.execute(sa.select(m.c.listing_id, sa.func.min(m.c.start_date)).group_by(m.c.listing_id)).all()
+    lately = pd.Timestamp(since) - pd.Timedelta(days=JOINED_LATELY_DAYS)
+    joined = {int(i) for i, day in began if pd.Timestamp(day) >= lately and pd.Timestamp(day) > pd.Timestamp(start)}
+    return sorted(r for r, i in market_rics(engine, market).items() if i in joined and not rics.is_index(r))
+
+
 class LsegLoad:
     """The steps of the module docstring over one engine and client."""
 
@@ -425,6 +472,25 @@ class LsegLoad:
         """How many requests a dataset's RICs are spread over, for this market."""
         return self.market.buckets[dataset] if dataset in self.market.buckets else BUCKETS[dataset]
 
+    def asks(
+        self, n: int, since: dt.date | None, *, years_before: int = 0, days_before_start: int = 0
+    ) -> list[tuple[list[str], str]]:
+        """``[(RICs, first day)]``: whom a step asks, and from when.
+
+        A build asks every share from the start (``days_before_start`` earlier); a refresh from ``years_before`` years
+        before ``since`` (nobody, if the load ends before it), and the shares that joined lately from the start
+        (:func:`joiner_rics`): until 2026-12-27 they were asked for the last weeks only, so 19 shares that joined in
+        November and December 2026 had two months of share counts and no dividend before them.
+        """
+        start = (pd.Timestamp(self.start) - pd.Timedelta(days=days_before_start)).date().isoformat()
+        everyone = buckets(self.equities(), n)
+        if since is None:
+            return [(chunk, start) for chunk in everyone]
+        lately = (pd.Timestamp(since) - pd.DateOffset(years=years_before)).date().isoformat()
+        new = joiner_rics(self.engine, self.market, since, start=self.start)
+        whole = [(new[i : i + JOINER_CHUNK], start) for i in range(0, len(new), JOINER_CHUNK)]
+        return ([(chunk, lately) for chunk in everyone] if since.isoformat() <= self.end else []) + whole
+
     # ------------------------------------------------------------ 0. discovery (India)
 
     def discover(self, since: dt.date | None = None, report: StepReport | None = None) -> StepReport:
@@ -513,8 +579,31 @@ class LsegLoad:
         month among the largest.
         """
         out = norm.candidate_spans(self.company_values_held(), self.market.candidate_cut, HISTORY_DAYS)
+        named = self.named_candidates()
+        if len(named):
+            out = pd.concat([out, named], ignore_index=True)
+            out = out.groupby("ric", as_index=False).agg(first=("first", "min"), last=("last", "max"))
         ended = pd.to_datetime(out["ric"].map(lambda r: rics.retired_on(str(r)))) + pd.offsets.MonthEnd(0)
         return out.assign(last=out["last"].where(ended.isna() | (out["last"] <= ended), ended))
+
+    def named_candidates(self) -> pd.DataFrame:
+        """``[ric, first, last]``: shares another source needs loaded, whatever their company value.
+
+        The Nifty 500's members we hold no listing for, with LSEG's RIC and the days each is needed (dataset
+        ``member_rics`` of vendor ``nse``, the latest :mod:`~equity_research.pipelines.load_nse` landed). LSEG has no
+        company values for some retired shares (JB Chemicals', a member 1998-2026), so the screen alone misses them.
+        """
+        cols = ["ric", "first", "last"]
+        with self.engine.begin() as conn:
+            batches = dataset_batches(conn, vendor="nse", dataset="member_rics")
+            if not batches:
+                return pd.DataFrame(columns=cols)
+            frame = read_frame(batches[-1]).dropna(subset=["ric"])
+            mark(conn, batches[-1].batch_id, "normalized")  # read: its RICs join the candidates
+        lo, hi = pd.Timestamp(self.start), pd.Timestamp(self.end)
+        first, last = pd.to_datetime(frame["first"]), pd.to_datetime(frame["last"])
+        frame = frame.assign(first=first.where(first > lo, lo), last=last.where(last < hi, hi))
+        return frame.loc[frame["last"] > frame["first"], cols].reset_index(drop=True)
 
     # ------------------------------------------------------------ 1. universe
 
@@ -537,6 +626,8 @@ class LsegLoad:
         described = self._describe(sorted(set(members) | set(self.levels())), report)
         attr, classes, batch_of, class_batch_of, batch_id, also_read = described
         used += sorted(set(batch_of.values()) | set(class_batch_of.values()) | set(also_read))
+        attr = self._follow_retired(attr, batch_of, report)
+        self._follow_moved(attr, batch_of, report)
         lines = norm.share_lines(attr)  # every code -> the RIC anchoring its share line
         report.notes["codes_left_out"] = sorted(set(attr["ric"]) - set(lines))
         anchors = attr[attr["ric"].isin(set(lines.values()))]
@@ -569,7 +660,11 @@ class LsegLoad:
                 batch_id=None,
             )
             report.notes["identifier_conflicts"] = len(conflicts)
+            report.notes["codes_replaced"] = self._close_replaced_codes(conn, anchors, line_of)
             index_ids = write_reference(conn)
+        spells, lists_read = self._replayed(intervals, index_ids, line_of, lines, report)
+        used += lists_read
+        with self.engine.begin() as conn:
             p = schema.price_bar
             first_trade = pd.Series(
                 dict(
@@ -577,18 +672,6 @@ class LsegLoad:
                 )
             )
             retired_until = self._retired_last_days(conn)
-            # a market's indices never share a member: one the replay leaves in two is put in one (chains largest first)
-            spells = pd.concat(
-                [self._spells(index_ids[code], frame_, line_of) for code, (_, frame_, _) in intervals.items()],
-                ignore_index=True,
-            )
-            today_ = {
-                (index_ids[code], line_of[r]) for code, (*_, rics_) in intervals.items() for r in rics_ if r in line_of
-            }
-            priority = {index_ids[code]: rank for rank, code in enumerate(intervals)}
-            spells, counts = disjoint(spells, self.start, today_, priority)
-            report.notes["memberships_moved_by_events"] = counts["moved"]
-            report.notes["membership_days_by_priority"] = counts["by_priority"]
             for code, (events_id, _, _) in intervals.items():
                 index_id = index_ids[code]
                 own = spells[spells["index_id"] == index_id]
@@ -596,6 +679,93 @@ class LsegLoad:
             for used_id in sorted(set(used)):
                 mark(conn, used_id, "normalized")
         return report
+
+    def _replayed(
+        self,
+        intervals: Mapping[str, tuple[int, pd.DataFrame, list[str]]],
+        index_ids: Mapping[str, int],
+        line_of: Mapping[str, int],
+        lines: Mapping[str, str],
+        report: StepReport,
+    ) -> tuple[pd.DataFrame, list[int]]:
+        """``(spells by listing, batches read)`` of the market's indices: the events replayed, ending in today's lists.
+
+        ``intervals``: each index's (events batch, :func:`~.normalize.memberships`, members today); ``line_of`` and
+        ``lines`` name each code's listing and the RIC anchoring it. A market's indices never share a member: one the
+        replay leaves in two is put in one (chains largest first). The moves the events miss are dated by
+        :meth:`_MemberLists.day_of` and noted for a person to read.
+        """
+        ids = {**self.listing_ids(), **line_of}
+        lists = _MemberLists(self, index_ids, ids, report)
+        spells = [self._spells(index_ids[code], frame, line_of) for code, (_, frame, _) in intervals.items()]
+        today = {(index_ids[code], line_of[r]) for code, (*_, now) in intervals.items() for r in now if r in line_of}
+        priority = {index_ids[code]: rank for rank, code in enumerate(intervals)}
+        rows = with_first_members(pd.concat(spells, ignore_index=True), self.start, lists.first_members())
+        rows = without_undated_joins(rows, self.start, today)
+        rows, counts = disjoint(rows, self.start, today, priority)
+        report.notes["memberships_moved_by_events"] = counts["moved"]
+        report.notes["membership_days_by_priority"] = counts["by_priority"]
+        live = {line_of[code] for code, anchor in lines.items() if not rics.is_retired(anchor)}
+        retired = set(line_of.values()) - live
+        dated = [(move, lists.day_of(move)) for move in moves_events_miss(rows, today, retired)]
+        code_of = {i: code for code, i in sorted(ids.items(), key=lambda known: not rics.is_retired(known[0]))}
+        index_of = {index_id: code for code, index_id in index_ids.items()}
+        report.notes["moves_events_miss"] = {
+            code_of[m.listing_id]: " -> ".join("none" if i is None else index_of[i] for i in (m.left, m.joined))
+            + f" {day:%Y-%m-%d}"
+            for m, day in dated
+        }
+        return with_moves(rows, dated), sorted(lists.batches)
+
+    def _close_replaced_codes(self, conn: Connection, anchors: pd.DataFrame, line_of: Mapping[str, int]) -> int:
+        """End each live share's RIC, ISIN, CUSIP and SEDOL that is not today's; how many were open.
+
+        A code is only ever added (a reverse split, a new country of registration, LSEG's history of a line that was
+        renamed), so until 2026-12-27 ten live shares had two ISINs with no end, and Dalmia Bharat was listed under
+        the one that had been retired. The old one ends the day the new took effect, where the new is dated later,
+        else the day LSEG first gave the new. A RIC ends when LSEG's lists name the share by another and no longer by
+        it (General Motors' ``GM.N`` when it moved to Nasdaq as ``GM.OQ``, 2026-11-17); a retired one says so itself.
+        """
+        live = anchors[~anchors["ric"].map(rics.is_retired)]
+        now = live.assign(listing_id=live["ric"].map(line_of)).dropna(subset=["listing_id"])
+        now = now.melt("listing_id", ["ric", "isin", "cusip", "sedol"], "id_type", "today").dropna(subset=["today"])
+        now = now.assign(id_type=now["id_type"].str.upper(), listing_id=now["listing_id"].astype(int))
+        now = now.drop_duplicates(["listing_id", "id_type"], keep=False)  # two live codes at once: neither is closed
+        t = core_schema.identifier
+        held = pd.DataFrame(
+            conn.execute(
+                sa.select(
+                    t.c.identifier_id, t.c.entity_id, t.c.id_type, t.c.value, t.c.valid_from, t.c.loaded_at
+                ).where(
+                    t.c.entity_type == "listing",
+                    t.c.id_type.in_(["RIC", "ISIN", "CUSIP", "SEDOL"]),
+                    t.c.vendor_id == vendor_id(VENDOR),
+                    t.c.valid_to.is_(None),
+                )
+            ).all(),
+            columns=["identifier_id", "listing_id", "id_type", "value", "valid_from", "loaded_at"],
+        )
+        held = held.assign(valid_from=pd.to_datetime(held["valid_from"])).merge(now, on=["listing_id", "id_type"])
+        current = held[held["value"] == held["today"]].sort_values("valid_from")
+        current = current.drop_duplicates(["listing_id", "id_type"], keep="last")
+        in_use = (held["id_type"] == "RIC") & (held["value"].map(rics.is_retired) | held["value"].isin(list(line_of)))
+        old = held[(held["value"] != held["today"]) & ~in_use].merge(
+            current[["listing_id", "id_type", "valid_from", "loaded_at"]],
+            on=["listing_id", "id_type"],
+            suffixes=("", "_new"),
+        )
+        if old.empty:
+            return 0
+        dated = old["valid_from_new"] > old["valid_from"]
+        ends = old["valid_from_new"].where(dated, pd.to_datetime(old["loaded_at_new"]).dt.normalize())
+        ends = ends.where(ends > old["valid_from"], old["valid_from"] + pd.Timedelta(days=1))
+        conn.execute(
+            sa.update(t)
+            .where(t.c.identifier_id == sa.bindparam("row"))
+            .values(valid_to=sa.bindparam("ends"), loaded_at=sa.func.sysutcdatetime()),
+            [{"row": int(i), "ends": d.date()} for i, d in zip(old["identifier_id"], ends, strict=True)],
+        )
+        return len(old)
 
     def _discovered_universe(self, report: StepReport) -> StepReport:
         """India's candidates as listings, with their codes, companies and sectors; our indices. No memberships.
@@ -613,7 +783,9 @@ class LsegLoad:
         attr, classes, batch_of, class_batch_of, batch_id, also_read = described
         searched = shares.set_index("ric")["ticker"]
         attr["ticker"] = attr["ticker"].where(attr["ticker"].notna(), attr["ric"].map(searched))
+        attr = self._follow_retired(attr, batch_of, report)
         history, history_batch = self._isin_history(candidates, report)
+        history = norm.own_isins(attr, history)
         used = sorted(
             set(batch_of.values()) | set(class_batch_of.values()) | set(also_read) | set(history_batch.values())
         )
@@ -632,7 +804,7 @@ class LsegLoad:
                 columns=["ric", "id_type", "value", "valid_from", "valid_to"],
             )
             isins = norm.dated_isins(attr[attr["ric"].map(rics.is_ric)], history).assign(id_type="ISIN")
-            codes = pd.concat([p for p in (codes, aliases, isins) if not p.empty], ignore_index=True)
+            codes = stacked([codes, aliases, isins])
             batches = pd.Series(batch_of) if not history_batch else pd.Series({**batch_of, **history_batch})
             codes = codes.assign(
                 entity_type="listing",
@@ -652,6 +824,7 @@ class LsegLoad:
             ]
             conflicts = add_identifiers(conn, codes.dropna(subset=["entity_id"])[columns], batch_id=None)
             report.notes["identifier_conflicts"] = len(conflicts)
+            report.notes["codes_replaced"] = self._close_replaced_codes(conn, anchors, line_of)
             retired = anchors[anchors["ric"].map(rics.is_retired)].set_index("ric")["ticker"].dropna()
             report.notes["retired_tickers_dated"] = self._date_retired_tickers(conn, retired, listing_ids, batch_of)
             write_reference(conn)
@@ -733,14 +906,16 @@ class LsegLoad:
 
         Codes, names, domicile (and, where the market asks, PermID, incorporation and TRBC industry) of every RIC, in
         buckets; ``others`` are the other batches read. A RIC LSEG describes not at all stays as a bare listing, so its
-        prices can still load.
+        prices can still load. Names and codes change (an ISIN at every reverse split), so they are asked again each
+        month: until 2026-12-27 a bucket kept its first answer until a RIC joined it.
         """
+        month = dt.date.today().replace(day=1).isoformat()
         attrs, classes, homes, firms, batch_id = [], [], [], [], None
         batch_of: dict[str, int] = {}
         class_batch_of: dict[str, int] = {}
         also_read: list[int] = []
         for chunk in buckets(everything, self.bucket_count("instruments")):
-            batch_id, raw = self.fetch("instruments", chunk, f.INSTRUMENT_FIELDS, {}, report)
+            batch_id, raw = self.fetch("instruments", chunk, f.INSTRUMENT_FIELDS, {}, report, as_of=month)
             attrs.append(norm.instruments(raw, level_currency=self.market.level_currency))
             batch_of |= dict.fromkeys(chunk, batch_id)
             class_id, raw = self.fetch("classification", chunk, f.CLASSIFICATION_FIELDS, {}, report)
@@ -764,6 +939,83 @@ class LsegLoad:
         attr["name"] = attr["name"].where(attr["name"].notna(), attr["ric"].map(names))
         return attr, pd.concat(classes, ignore_index=True), batch_of, class_batch_of, batch_id, also_read
 
+    def _follow_retired(self, attr: pd.DataFrame, batch_of: dict[str, int], report: StepReport) -> pd.DataFrame:
+        """A share that has left the market keeps its listing, which takes LSEG's new spelling of its RIC.
+
+        Without this the new spelling (:func:`~.normalize.just_retired`) was loaded as a new share: it took the index
+        memberships, the prices stayed with the old one, and the backtests lost the share's whole history - 26 of the
+        US and London shares that left in November and December 2026 (found 2026-12-27). A second listing made so is
+        folded into the first. Returns ``attr`` with the codes we hold where LSEG gives a retired RIC none, so that a
+        share which only changed its ticker - its old RIC retired, its new one under the same ISIN - is one line too.
+        """
+        t = core_schema.identifier
+        ric = (t.c.entity_type == "listing", t.c.id_type == "RIC")
+        with self.engine.begin() as conn:
+            held = pd.DataFrame(
+                conn.execute(sa.select(t.c.value, t.c.entity_id, t.c.loaded_at).where(*ric)).all(),
+                columns=["ric", "listing_id", "stored"],
+            )
+            retired = norm.just_retired(attr["ric"], held)
+            if not retired:
+                return attr
+            holder = dict(zip(held["ric"], held["listing_id"].astype(int), strict=True))
+            for live, code in retired.items():
+                if code in holder:  # recorded twice, or both spellings on one listing: the live one goes
+                    if holder[code] != holder[live]:
+                        its_ticker = (t.c.entity_type == "listing", t.c.id_type == "TICKER")  # dated to its few weeks
+                        conn.execute(sa.delete(t).where(*its_ticker, t.c.entity_id == holder[code]))
+                        merge_listings(conn, holder[live], [holder[code]])
+                    conn.execute(sa.delete(t).where(*ric, t.c.value == live))
+                else:
+                    respelled = {"value": code, "batch_id": batch_of[code], "loaded_at": sa.func.sysutcdatetime()}
+                    conn.execute(sa.update(t).where(*ric, t.c.value == live).values(respelled))
+            report.notes["retired"] = sorted(retired.values())
+            listing_of = {code: holder[live] for live, code in retired.items()}
+            ours = pd.DataFrame(
+                [
+                    tuple(row)
+                    for chunk in _id_chunks(list(listing_of.values()))
+                    for row in conn.execute(
+                        sa.select(t.c.entity_id, t.c.id_type, t.c.value)
+                        .where(t.c.entity_type == "listing", t.c.entity_id.in_(chunk))
+                        .order_by(t.c.valid_from, t.c.loaded_at)
+                    ).all()
+                ],
+                columns=["listing_id", "id_type", "value"],
+            )
+        lid = attr["ric"].map(listing_of)
+        for column in ("isin", "cusip", "sedol"):
+            latest = ours[ours["id_type"] == column.upper()].drop_duplicates("listing_id", keep="last")
+            known = lid.map(dict(zip(latest["listing_id"], latest["value"], strict=True)))
+            attr = attr.assign(**{column: attr[column].where(attr[column].notna(), known)})
+        return attr
+
+    def _follow_moved(self, attr: pd.DataFrame, batch_of: Mapping[str, int], report: StepReport) -> None:
+        """A share that changed exchange keeps its listing, which gets its new RIC beside the old one.
+
+        LSEG's lists and events name it by the new one alone from then on, its past included, and the old one is not
+        retired (General Motors: ``GM.N``, then ``GM.OQ``). A new live RIC under the ISIN of a live share that nothing
+        LSEG names any more is that share; loaded as a new one it would lose its history, as those that left did.
+        """
+        t = core_schema.identifier
+        held = self.listing_ids()
+        with self.engine.begin() as conn:
+            isins = conn.execute(
+                sa.select(t.c.value, t.c.entity_id).where(
+                    t.c.entity_type == "listing",
+                    t.c.id_type == "ISIN",
+                    t.c.vendor_id == vendor_id(VENDOR),
+                    t.c.valid_to.is_(None),
+                )
+            ).all()
+            moved = norm.moved_shares(attr, held, {str(isin): int(i) for isin, i in isins})
+            report.notes["moved_exchange"] = sorted(moved)
+            if moved:
+                rows = pd.DataFrame({"value": list(moved), "entity_id": list(moved.values())})
+                rows = rows.assign(entity_type="listing", id_type="RIC", valid_from=OPEN_START, valid_to=None)
+                rows = rows.assign(vendor_id=vendor_id(VENDOR), batch_id=rows["value"].map(batch_of))
+                add_identifiers(conn, rows, batch_id=None)
+
     def _write_listings(
         self, conn: Connection, frame: pd.DataFrame, lines: dict[str, str], batch_id: int | None, report: StepReport
     ) -> tuple[dict[str, int], dict[str, int]]:
@@ -772,18 +1024,25 @@ class LsegLoad:
         A company is named by its CUSIP; one without (London's, US-listed ones registered abroad) by LSEG's PermID
         where asked (:attr:`Market.company_fields`), else by its share's ISIN; a share LSEG gives none of these for
         (Arcosa) by the share's own RIC, until the SEC's CIK (matched by ticker) joins it to the right one - an equity
-        listing never stands alone. Share lines recorded as separate listings before become one.
+        listing never stands alone. A share we hold keeps the company it has (:meth:`_keep_companies`). Share lines
+        recorded as separate listings before become one.
         """
         before = anchor_map(conn, "listing", "RIC")
+        frame, housed = self._keep_companies(conn, frame, before, batch_id, report)
+        t = core_schema.listing
+        quoted = dict(conn.execute(sa.select(t.c.listing_id, t.c.currency).where(t.c.currency.is_not(None))).all())
+        # what a share is quoted in is its prices' (the ``quotes`` step): the exchange's own would undo it every load
+        frame = frame.assign(currency=frame["anchor"].map(before).map(quoted).fillna(frame["currency"]))
         listing_cols = frame.drop(
             columns=["sector", "industry_group", "industry", "issuer_isin", "issuer_permid", "incorporated"]
         )
         ids = ensure_listings(
             conn, listing_cols, anchor_type="RIC", issuer_anchor_type="CUSIP", vendor=VENDOR, batch_id=batch_id
         )
-        abroad = frame["issuer_isin"].notna()
         by_permid = frame["issuer_permid"].notna()
-        bare = frame["issuer_anchor"].isna() & ~abroad & ~by_permid & frame["instrument_type"].isin(["equity", "fund"])
+        abroad = frame["issuer_isin"].notna()
+        nameless = frame["issuer_anchor"].isna() & ~abroad & ~by_permid
+        bare = nameless & ~housed & frame["instrument_type"].isin(["equity", "fund"])
         for rows, anchor_of, issuer_code in (
             (by_permid, frame["issuer_permid"], "PERMID"),
             (abroad, frame["issuer_isin"], "ISIN"),
@@ -808,6 +1067,46 @@ class LsegLoad:
         report.notes |= {"listings": len(set(line_of.values())), "listings_created": ids.listings_created}
         report.notes |= {"issuers_created": ids.issuers_created, "listings_merged": merged}
         return ids.listing_ids, line_of
+
+    @staticmethod
+    def _keep_companies(
+        conn: Connection, frame: pd.DataFrame, before: dict[str, int], batch_id: int | None, report: StepReport
+    ) -> tuple[pd.DataFrame, pd.Series]:
+        """``(frame, which rows' shares have a company)``, without the company codes of the shares that keep theirs.
+
+        LSEG names a share's company anew when it reorganises under a holding company or moves abroad, and now and then
+        passes over a share altogether. Either gave the share a second, new company and left its accounts with the
+        first: the backtests lost Sysco's and IG Group's from 2026-12-23, and Innovex's on the 28th. So a share whose
+        company is known by a code keeps it, and a code nobody has becomes one more of that company's. One known only
+        by its share's RIC is a stand-in: the first code LSEG names it by replaces it.
+        """
+        kinds = {"issuer_anchor": "CUSIP", "issuer_permid": "PERMID", "issuer_isin": "ISIN"}
+        t = core_schema.listing
+        companies = dict(conn.execute(sa.select(t.c.listing_id, t.c.issuer_id).where(t.c.issuer_id.is_not(None))).all())
+        company = frame["anchor"].map(before).map(companies)
+        holders = {kind: anchor_map(conn, "issuer", kind) for kind in kinds.values()}
+        keeps = company.isin({issuer for held in holders.values() for issuer in held.values()})
+        renamed: list[str] = []
+        for column, kind in kinds.items():
+            answered = frame[keeps & frame[column].notna()]
+            holder = answered[column].astype(str).map(holders[kind])
+            renamed += answered.loc[holder != company[answered.index], "anchor"].tolist()
+            new = answered[holder.isna()]
+            codes = pd.DataFrame(
+                {
+                    "entity_type": "issuer",
+                    "entity_id": company[new.index],
+                    "id_type": kind,
+                    "value": new[column].astype(str),
+                    "valid_from": None,
+                    "valid_to": None,
+                    "vendor_id": vendor_id(VENDOR),
+                }
+            )
+            add_identifiers(conn, codes, batch_id=batch_id)
+        report.notes["companies_kept"] = sorted(renamed)[:50]
+        without = frame[list(kinds)].mask(keeps, None)
+        return frame.assign(**{column: without[column] for column in kinds}), company.notna()
 
     def _domicile(self, chunk: list[str], report: StepReport) -> tuple[int | None, pd.DataFrame]:
         """``(batch, [ric, domicile])``; empty (and noted) when LSEG does not know the field - it must not stop."""
@@ -869,7 +1168,7 @@ class LsegLoad:
             )
 
     @staticmethod
-    def _spells(index_id: int, intervals: pd.DataFrame, listing_ids: dict[str, int]) -> pd.DataFrame:
+    def _spells(index_id: int, intervals: pd.DataFrame, listing_ids: Mapping[str, int]) -> pd.DataFrame:
         """The index's replayed spells by listing: spells of codes that turned out to be one share line merged."""
         rows = pd.DataFrame(
             {
@@ -930,10 +1229,15 @@ class LsegLoad:
         """``[ric, listing_id, first, last]``: the days each listing's prices are needed for.
 
         A member's, from :data:`HISTORY_DAYS` before it joined until it left; India's candidates' from the company
-        values (:meth:`candidates`, which allow for the history already).
+        values (:meth:`candidates`, which allow for the history already). Each RIC a share line was ever called is
+        asked for over the whole span, but one that was replaced: it still answers, with what trades on the exchange
+        the share has left (a cent off, a tenth of the volume), and each refresh would write one over the other.
         """
-        ids = self.listing_ids()  # every RIC a share line was ever called: each is asked for over the whole span
-        codes = pd.DataFrame({"ric": list(ids), "listing_id": list(ids.values())})
+        ids = self.listing_ids()
+        t = core_schema.identifier
+        with self.engine.connect() as conn:
+            replaced = set(conn.scalars(sa.select(t.c.value).where(t.c.id_type == "RIC", t.c.valid_to.is_not(None))))
+        codes = pd.DataFrame([(r, i) for r, i in ids.items() if r not in replaced], columns=["ric", "listing_id"])
         if self.market.discovery:
             c = self.candidates()
             c = c.assign(listing_id=c["ric"].map(ids)).dropna(subset=["listing_id"]).astype({"listing_id": int})
@@ -972,25 +1276,93 @@ class LsegLoad:
         not once a year. In a build, a listing priced to the end of its part of a window is done and not asked again
         (a load stopped by the allowance resumes with the rest); a refresh asks every listing from ``since`` again
         (vendors correct recent days), by ``get_data`` - one request per call of :data:`PRICE_CHUNK` RICs, not one
-        per RIC - except index levels, which stay histories (a handful of RICs).
+        per RIC - except index levels, which stay histories (a handful of RICs), and a share whose closes no longer
+        equal the stored ones (:func:`~.normalize.closes_agree`: a few a month). A refresh first asks the shares whose
+        earlier prices were never asked for their history (:meth:`_history_missing`).
         """
         report = report or StepReport()  # the caller's, so work done before a stop is still reported
         spans = self.spans()
         ids = self.listing_ids()
-        if since is not None and self.market.discovery:
-            # a share that became a candidate since the build has no prices yet: its whole history, as a build asks
-            with self.engine.connect() as conn:
-                priced = {int(i) for (i,) in conn.execute(sa.select(schema.price_bar.c.listing_id).distinct()).all()}
-            self._price_windows(spans[~spans["listing_id"].isin(priced)], None, ids, report)
+        if since is not None:
+            missing = self._history_missing(spans, since)
+            report.notes["asked_their_history"] = int(missing["listing_id"].nunique())
+            self._price_windows(missing, None, ids, report, again=True)
         self._price_windows(spans, since, ids, report)
+        if since is not None:
+            self._price_windows(self._last_weeks_missing(spans), None, ids, report)
         with self.engine.begin() as conn:
             self._close_retired(conn)
         return report
 
+    def _history_missing(self, spans: pd.DataFrame, since: dt.date) -> pd.DataFrame:
+        """The ``spans`` still needed on ``since`` whose prices before it LSEG was never asked for.
+
+        A share that has just joined an index (in India: become a candidate) has none, and one back in an index after
+        years out has none since it left. Until 2026-12-27 a refresh in New York and London asked such a share for its
+        own few weeks only: those are found by where their prices begin (:data:`~equity_research.quality.checks.
+        CUT_SHORT`) and asked again. A share suspended for a fortnight is asked too, at a request a refresh.
+        """
+        day = pd.Timestamp(since)
+        slack = pd.Timedelta(days=DONE_TOLERANCE_DAYS)
+        needed = spans[(spans["last"] >= day) & (spans["first"] < day - slack)]
+        p = schema.price_bar
+        with self.engine.connect() as conn:
+            newest = {
+                int(i): pd.Timestamp(last)
+                for i, last in conn.execute(
+                    sa.select(p.c.listing_id, sa.func.max(p.c.trade_date))
+                    .where(p.c.vendor_id == vendor_id(VENDOR), p.c.trade_date < day.date())
+                    .group_by(p.c.listing_id)
+                ).all()
+            }
+            cut = {int(i) for (i,) in conn.execute(sa.text(CUT_SHORT + "SELECT listing_id FROM cut_short")).all()}
+        held = pd.to_datetime(needed["listing_id"].map(newest))
+        gap = needed[held.isna() | (held < day - slack)]
+        gap = gap.assign(first=held[gap.index].fillna(gap["first"]))  # only what is missing of a history that stopped
+        out = [gap, needed[needed["listing_id"].isin(cut - set(gap["listing_id"]))]]
+        if self.market.discovery:  # a candidate no longer listed is loaded too: it may have been a member
+            out.append(spans[~spans["listing_id"].isin(set(newest) | set(needed["listing_id"]))])
+        return pd.concat(out, ignore_index=True)
+
+    def _last_weeks_missing(self, spans: pd.DataFrame) -> pd.DataFrame:
+        """The ``spans`` of members that left the market lately and whose prices stop before the month they left in.
+
+        LSEG can have no prices under a RIC it has just respelled (MarketAxess and Iridium on 2026-12-23, weeks after
+        their last bar here); a later refresh starts after the gap, so they are asked for a history until they have it:
+        a week without a bar before that month is a gap.
+        """
+        month = pd.to_datetime(spans["ric"].map(lambda r: rics.retired_on(str(r))))
+        end = pd.Timestamp(self.end)
+        lately = spans[month >= end - pd.Timedelta(days=LEFT_LATELY_DAYS)]
+        p = schema.price_bar
+        with self.engine.connect() as conn:
+            newest = {
+                int(i): pd.Timestamp(day)
+                for chunk in _id_chunks(lately["listing_id"].unique().tolist())
+                for i, day in conn.execute(
+                    sa.select(p.c.listing_id, sa.func.max(p.c.trade_date))
+                    .where(p.c.vendor_id == vendor_id(VENDOR), p.c.listing_id.in_(chunk))
+                    .group_by(p.c.listing_id)
+                ).all()
+            }
+        held = pd.to_datetime(lately["listing_id"].map(newest))
+        began = month[lately.index]
+        missing = (lately["last"] >= held) & (held < began - pd.Timedelta(days=7))
+        return lately[missing].assign(last=began[missing] + pd.offsets.MonthEnd(0))
+
     def _price_windows(
-        self, spans: pd.DataFrame, since: dt.date | None, ids: dict[str, int], report: StepReport
+        self,
+        spans: pd.DataFrame,
+        since: dt.date | None,
+        ids: dict[str, int],
+        report: StepReport,
+        *,
+        again: bool = False,
     ) -> None:
-        """:meth:`prices` for ``spans``: histories window by window (a build), else ``get_data`` from ``since``."""
+        """:meth:`prices` for ``spans``: histories window by window (a build), else ``get_data`` from ``since``.
+
+        ``again``: ask also a listing whose prices reach the end of its window, as what it lacks lies before them.
+        """
         first = pd.Timestamp(since) if since else pd.Timestamp(self.start) - pd.Timedelta(days=HISTORY_DAYS)
         last = pd.Timestamp(self.end)
         for lo, hi in price_windows(first, last):
@@ -998,7 +1370,7 @@ class LsegLoad:
             window = {"start": lo.date().isoformat(), "end": hi.date().isoformat()}
             wanted = sorted(alive["ric"].unique())
             if since is None:
-                done = self._priced_through(lo, hi, alive)
+                done = set() if again else self._priced_through(lo, hi, alive)
                 wanted = [r for r in wanted if ids.get(r) not in done]
             levels = [r for r in wanted if r.startswith(".")]  # index levels: no volume, asked apart
             shares = [r for r in wanted if not r.startswith(".")]
@@ -1011,17 +1383,14 @@ class LsegLoad:
                 for chunk in chunks:
                     batch_id, raw = self.fetch("prices", chunk, list(self.market.daily_fields), daily, report)
                     bars = norm.daily_prices(raw, window["start"], window["end"])
-                    if self.market.verified_refresh:
-                        held = self._closes_between(chunk, ids, lo, hi)
-                        good = norm.closes_agree(bars[["ric", "trade_date", "close"]], held)
-                        # a RIC with nothing new (a retired code of a live line) has nothing to verify or to ask
-                        others = [r for r in chunk if r in set(bars["ric"]) and r not in good]
-                        bars = bars[bars["ric"].isin(good)]
-                        requests += [(others, list(self.market.history_fields))] if others else []
-                        report.notes["refreshed_by_history"] = int(report.notes.get("refreshed_by_history", 0)) + len(
-                            others
-                        )
-                    self._write_new(bars, ids, batch_id, report)
+                    held = self._closes_between(chunk, ids, lo, hi)
+                    good = norm.closes_agree(bars[["ric", "trade_date", "close"]], held)
+                    # a RIC with nothing new (a retired code of a live line) has nothing to verify or to ask
+                    others = [r for r in chunk if r in set(bars["ric"]) and r not in good]
+                    requests += [(others, list(self.market.history_fields))] if others else []
+                    asked = int(report.notes.get("refreshed_by_history", 0))
+                    report.notes["refreshed_by_history"] = asked + len(others)
+                    self._write_new(bars[bars["ric"].isin(good)], ids, batch_id, report)
             requests += [(levels, f.LEVEL_HISTORY_FIELDS)] if levels else []
             for chunk, fields_ in requests:
                 batch_id, raw = self.fetch(
@@ -1046,7 +1415,8 @@ class LsegLoad:
 
         A listing is retired when every RIC it ever had is retired (a renamed share line keeps its old RIC as an
         alias and is still live). Its ticker is valid from its first price to its last, so another vendor naming the
-        company by ticker and date (Norgate's ``LEH-200809``) finds it - and not today's holder of that ticker. A live
+        company by ticker and date (Norgate's ``LEH-200809``) finds it - and not today's holder of that ticker; one
+        that has just retired held its ticker with no dates, and gets the same ones. A live
         listing's ticker that a retired one held before it is dated from the live one's first trade.
         """
         retired = RETIRED_LISTINGS
@@ -1070,6 +1440,40 @@ class LsegLoad:
                 "AND l.delisted_on IS NOT NULL AND m.start_date <= l.delisted_on"
             ),
             {"v": vendor_id(VENDOR)},
+        )
+        conn.execute(
+            sa.text(
+                "UPDATE t SET valid_from = p.first_day, valid_to = DATEADD(day, 1, l.delisted_on) "
+                "FROM core.identifier t JOIN core.listing l ON l.listing_id = t.entity_id JOIN ("
+                "SELECT listing_id, MIN(trade_date) AS first_day FROM equity.price_bar WHERE vendor_id = :v "
+                "GROUP BY listing_id) p ON p.listing_id = l.listing_id "
+                "WHERE t.entity_type = 'listing' AND t.id_type = 'TICKER' AND t.valid_to IS NULL "
+                f"AND l.listing_id IN ({retired}) AND l.delisted_on IS NOT NULL "
+                "AND NOT EXISTS (SELECT 1 FROM core.identifier d WHERE d.id_type = 'TICKER' AND d.value = t.value "
+                "AND d.market = t.market AND d.valid_from = p.first_day AND d.identifier_id <> t.identifier_id)"
+            ),
+            {"v": vendor_id(VENDOR)},
+        )
+        # one dated when only a part of its prices was in: a build in windows, last weeks that LSEG sent later
+        conn.execute(
+            sa.text(
+                "UPDATE t SET valid_to = DATEADD(day, 1, l.delisted_on) FROM core.identifier t "
+                "JOIN core.listing l ON l.listing_id = t.entity_id "
+                "WHERE t.entity_type = 'listing' AND t.id_type = 'TICKER' AND t.vendor_id = :v "
+                f"AND t.valid_to <= l.delisted_on AND l.listing_id IN ({retired}) "
+                "AND NOT EXISTS (SELECT 1 FROM core.identifier d WHERE d.entity_type = 'listing' "
+                "AND d.id_type = 'TICKER' AND d.entity_id = t.entity_id AND d.identifier_id <> t.identifier_id)"
+            ),
+            {"v": vendor_id(VENDOR)},
+        )
+        # an undated one beside the dated (Valaris, VAL since 2021 and Valspar's before) says nothing more
+        conn.execute(
+            sa.text(
+                "DELETE t FROM core.identifier t WHERE t.entity_type = 'listing' AND t.id_type = 'TICKER' "
+                f"AND t.valid_to IS NULL AND t.entity_id IN ({retired}) AND EXISTS (SELECT 1 FROM core.identifier d "
+                "WHERE d.entity_type = 'listing' AND d.id_type = 'TICKER' AND d.entity_id = t.entity_id "
+                "AND d.value = t.value AND d.market = t.market AND d.valid_to IS NOT NULL)"
+            )
         )
         lives = pd.DataFrame(
             conn.execute(
@@ -1188,14 +1592,18 @@ class LsegLoad:
 
         From the first price on (:data:`HISTORY_DAYS` before the start), not the start: a split or dividend in the
         prices' first year would otherwise be missing from the returns and momentum the start's research reads (until
-        2026-11-14 they began at the start, and ten S&P 500 splits of January 2005 were booked as halvings).
+        2026-11-14 they began at the start, and ten S&P 500 splits of January 2005 were booked as halvings). A refresh
+        asks the last year again, at no more requests: LSEG's window goes by an earlier day than the ex-date, it seems
+        the announcement's. Bosch's split of 2026-12-23 was in no answer asked from the first of that month, nor were
+        four others and a spin-off (until 2026-12-27).
         """
         report = report or StepReport()  # the caller's, so work done before a stop is still reported
         ids = self.listing_ids()
-        first = since or (pd.Timestamp(self.start) - pd.Timedelta(days=HISTORY_DAYS)).date()
-        window = {"SDate": first.isoformat(), "EDate": self.end}
         unverified = by_count = 0
-        for chunk in buckets(self.equities(), self.bucket_count("actions")):
+        for chunk, first in self.asks(
+            self.bucket_count("actions"), since, years_before=1, days_before_start=HISTORY_DAYS
+        ):
+            window = {"SDate": first, "EDate": self.end}
             batch_id, raw = self.fetch("dividends", chunk, list(self.market.dividend_fields), window, report)
             div = norm.dividends(raw).assign(action_type="cash_dividend", ratio=None)
             fields_ = list(self.market.capital_change_fields)
@@ -1222,8 +1630,7 @@ class LsegLoad:
             # a split the price does not confirm is not one: a real split always shows in unadjusted prices, and a
             # phantom one (Covidien's "100-for-1" of 2011-03-21) would multiply that day's return a hundredfold
             confirmed = changes[changes["verified"]].drop(columns="verified")
-            parts = [div, confirmed.assign(amount=None)]
-            rows = pd.concat([p for p in parts if not p.empty] or parts[:1], ignore_index=True)
+            rows = stacked([div, confirmed.assign(amount=None)])
             rows = rows.assign(listing_id=rows["ric"].map(ids), vendor_id=vendor_id(VENDOR)).dropna(
                 subset=["listing_id"]
             )
@@ -1293,11 +1700,13 @@ class LsegLoad:
     def _held_splits(self, chunk: list[str], ids: dict[str, int]) -> pd.DataFrame:
         """``[ric, ex_date, ratio]``: the splits and spin-offs already stored for the chunk's listings."""
         a = schema.corporate_action
-        out = pd.concat(
-            [self._of_chunk(chunk, ids, a, "ex_date", "ratio", action_type=kind) for kind in ("split", "spinoff")],
-            ignore_index=True,
-        )
-        return out.dropna(subset=["ratio"]).astype({"ratio": float})
+        held = [
+            self._of_chunk(chunk, ids, a, "ex_date", "ratio", action_type=kind)
+            .dropna(subset=["ratio"])
+            .astype({"ratio": float})
+            for kind in ("split", "spinoff")
+        ]
+        return pd.concat([h for h in held if len(h)] or held[:1], ignore_index=True)
 
     def fx(self, since: dt.date | None = None, report: StepReport | None = None) -> StepReport:
         """Daily exchange rates of the currencies this market's dividends are declared in, and of its own.
@@ -1423,7 +1832,10 @@ class LsegLoad:
                     {"v": vendor_id(VENDOR)},
                 ).all()
             }
-        todo = sorted((jumpers | {i for i, c in now.items() if c != default}) & mine)
+            t = core_schema.listing
+            stored = {int(i): c for i, c in conn.execute(sa.select(t.c.listing_id, t.c.currency)).all() if i in mine}
+        elsewhere = {i for i, c in now.items() if c != default or stored.get(i) != c}
+        todo = sorted((jumpers | elsewhere) & mine)
         changed = 0
         p, a, s = schema.price_bar, schema.corporate_action, schema.share_count
         for listing_id in todo:
@@ -1457,23 +1869,24 @@ class LsegLoad:
             )
             found = norm.quote_currencies(bars, now.get(listing_id, default), rates, quiet, counts)
             moved = bars.assign(currency=found)[found != bars["currency"]]
-            if moved.empty:
-                continue
+            latest = str(found.iloc[-1])
             with self.engine.begin() as conn:
-                upsert(
-                    conn,
-                    schema.price_bar,
-                    moved[["trade_date", "currency"]].assign(listing_id=listing_id, vendor_id=vendor_id(VENDOR)),
-                    key=["listing_id", "vendor_id", "trade_date"],
-                    batch_id=used[0] if used else None,
-                )
-                upsert(
-                    conn,
-                    core_schema.listing,
-                    pd.DataFrame({"listing_id": [listing_id], "currency": [str(found.iloc[-1])]}),
-                    key=["listing_id"],
-                )
-            changed += 1
+                if len(moved):
+                    upsert(
+                        conn,
+                        schema.price_bar,
+                        moved[["trade_date", "currency"]].assign(listing_id=listing_id, vendor_id=vendor_id(VENDOR)),
+                        key=["listing_id", "vendor_id", "trade_date"],
+                        batch_id=used[0] if used else None,
+                    )
+                if stored.get(listing_id) != latest:  # its bars may say so already: a refresh's come with their own
+                    upsert(
+                        conn,
+                        core_schema.listing,
+                        pd.DataFrame({"listing_id": [listing_id], "currency": [latest]}),
+                        key=["listing_id"],
+                    )
+            changed += len(moved) > 0
         with self.engine.begin() as conn:
             for read in used:
                 mark(conn, read, "normalized")
@@ -1486,8 +1899,8 @@ class LsegLoad:
         """Monthly share counts per share class and the free float."""
         report = report or StepReport()  # the caller's, so work done before a stop is still reported
         ids = self.listing_ids()
-        window = {"SDate": (since or pd.Timestamp(self.start).date()).isoformat(), "EDate": self.end, **f.MONTHLY}
-        for chunk in buckets(self.equities(), self.bucket_count("shares")):
+        for chunk, first in self.asks(self.bucket_count("shares"), since):
+            window = {"SDate": first, "EDate": self.end, **f.MONTHLY}
             batch_id, shares_raw = self.fetch("shares_outstanding", chunk, f.SHARES_FIELDS, window, report)
             float_id, float_raw = self.fetch("free_float", chunk, f.FREE_FLOAT_FIELDS, window, report)
             counts = norm.share_counts(shares_raw, float_raw)
@@ -1521,10 +1934,9 @@ class LsegLoad:
             issuer_of = dict(
                 conn.execute(sa.select(core_schema.listing.c.listing_id, core_schema.listing.c.issuer_id)).all()
             )
-        begin = (pd.Timestamp(since) - pd.DateOffset(years=1)).date() if since else pd.Timestamp(self.start).date()
-        window = {"SDate": begin.isoformat(), "EDate": self.end, **f.QUARTERLY}
-        in_dollars = {**window, **f.STATEMENT_PARAMS}
-        for chunk in buckets(self.equities(), BUCKETS["statements"]):
+        for chunk, first in self.asks(BUCKETS["statements"], since, years_before=1):
+            window = {"SDate": first, "EDate": self.end, **f.QUARTERLY}
+            in_dollars = {**window, **f.STATEMENT_PARAMS}
             announced_id, announced_raw = self.fetch("announcements", chunk, f.ANNOUNCEMENT_FIELDS, window, report)
             batch_id, raw = self.fetch("statements", chunk, f.STATEMENT_FIELDS, in_dollars, report)
             facts = norm.statements(raw, norm.announcements(announced_raw))
@@ -1563,10 +1975,9 @@ class LsegLoad:
             issuer_of = dict(
                 conn.execute(sa.select(core_schema.listing.c.listing_id, core_schema.listing.c.issuer_id)).all()
             )
-        begin = (pd.Timestamp(since) - pd.DateOffset(years=1)).date() if since else pd.Timestamp(self.start).date()
-        window = {"SDate": begin.isoformat(), "EDate": self.end}
         currency = {"Curn": self.market.level_currency}
-        for chunk in buckets(self.equities(), self.bucket_count("statements")):
+        for chunk, first in self.asks(self.bucket_count("statements"), since, years_before=1):
+            window = {"SDate": first, "EDate": self.end}
             periods_id, periods = self.fetch(
                 dataset, chunk, f.UK_STATEMENT_FIELDS, {**window, **interim, **currency}, report
             )
@@ -1634,11 +2045,11 @@ class LsegLoad:
             issuer_of = dict(
                 conn.execute(sa.select(core_schema.listing.c.listing_id, core_schema.listing.c.issuer_id)).all()
             )
-        begin = (pd.Timestamp(since) - pd.DateOffset(years=1)).date() if since else pd.Timestamp(self.start).date()
-        window = {"SDate": begin.isoformat(), "EDate": self.end, **f.YEARLY_STATEMENT_PARAMS}
         announced = self.announcements_held()
+        asks = self.asks(BUCKETS["annuals"], since, years_before=1)
         for field_ in f.ANNUAL_ITEMS:
-            for chunk in buckets(self.equities(), BUCKETS["annuals"]):
+            for chunk, first in asks:
+                window = {"SDate": first, "EDate": self.end, **f.YEARLY_STATEMENT_PARAMS}
                 batch_id, raw = self.fetch("annual_statements", chunk, f.annual_fields(field_), window, report)
                 facts = norm.annual_statement(raw, field_, announced)
                 facts = facts.assign(issuer_id=facts["ric"].map(ids).map(issuer_of), vendor_id=vendor_id(VENDOR))
@@ -1659,6 +2070,98 @@ class LsegLoad:
                     )
                     mark(conn, batch_id, "normalized")
         return report
+
+
+class _MemberLists:
+    """Who was in a market's indices on a day: today's lists as each load landed them, and LSEG's lists of past days.
+
+    A past day's list is asked once, ever: the ~20 that London took on 2026-12-27 are read back by every load since.
+    """
+
+    def __init__(
+        self, load: LsegLoad, index_ids: Mapping[str, int], ids: Mapping[str, int], report: StepReport
+    ) -> None:
+        self.load = load
+        self.report = report
+        self.ids = ids  # every code -> its listing
+        self.chain = {index_ids[code]: chain for code, chain in load.market.chains.items()}
+        self.landed = {index_id: self._landed(chain) for index_id, chain in self.chain.items()}
+        self.batches: set[int] = set()  # the past lists' batches
+        self._read: dict[tuple[int, pd.Timestamp, bool], set[int]] = {}
+        self._retired: dict[str, list[tuple[pd.Timestamp, int]]] = {}  # a RIC before it retired -> (when, listing)
+        for code, listing_id in ids.items():
+            if (ended := rics.retired_on(code)) is not None:
+                self._retired.setdefault(code.split("^", 1)[0], []).append((ended, listing_id))
+
+    def _landed(self, chain: str) -> dict[pd.Timestamp, int]:
+        """``{day: batch}``: the ``index_members`` answers for ``chain``, each asked on its day."""
+        whom = request_key("index_members", [f"0#{chain}"], f.SNAPSHOT_FIELDS, {}).rsplit(":", 1)[1]
+        b = core_schema.batch
+        with self.load.engine.connect() as conn:
+            rows = conn.execute(
+                sa.select(b.c.source, b.c.batch_id).where(
+                    b.c.vendor_id == vendor_id(VENDOR), b.c.dataset == "index_members", b.c.source.like(f"%:{whom}")
+                )
+            ).all()
+        days = [(re.search(r'"as_of": "([0-9-]{10})"', str(source)), int(batch_id)) for source, batch_id in rows]
+        return {pd.Timestamp(day.group(1)): batch_id for day, batch_id in days if day is not None}
+
+    def members(self, index_id: int, day: pd.Timestamp, *, past: bool) -> set[int]:
+        """The listings in the index on ``day``: by LSEG's list of that past day, or by the list landed on it."""
+        key = (index_id, day, past)
+        if key not in self._read:
+            if past:
+                asked = {"SDate": day.date().isoformat()}
+                batch_id, raw = self.load.fetch(
+                    "past_members", [self.chain[index_id]], f.PAST_MEMBER_FIELDS, asked, self.report
+                )
+                self.batches.add(batch_id)
+                codes = norm.past_members(raw)
+            else:
+                with self.load.engine.connect() as conn:
+                    batch = get_batch(conn, self.landed[index_id][day])
+                codes = norm.members_today(read_frame(batch).drop(columns=REQUEST_COLUMN, errors="ignore"))
+            self._read[key] = {i for c in codes if (i := self._listing(c, day)) is not None}
+        return self._read[key]
+
+    def _listing(self, code: str, day: pd.Timestamp) -> int | None:
+        """The listing a list of ``day`` calls ``code``: LSEG may have respelled it since (``AES.N^L26``)."""
+        ended = [(on, i) for on, i in self._retired.get(code, []) if on >= day.replace(day=1)]
+        return self.ids.get(code) if code in self.ids or not ended else min(ended)[1]
+
+    def first_members(self) -> set[tuple[int, int]]:
+        """The ``(index_id, listing_id)`` in the first list of each index a load landed: the build's day."""
+        return {(i, m) for i, days in self.landed.items() if days for m in self.members(i, min(days), past=False)}
+
+    def shows(self, move: Move, day: pd.Timestamp, *, past: bool) -> bool:
+        """Whether the lists of ``day`` have the share where today's have it.
+
+        In the index it joined, or no longer in the one it left: either says so, as one of the two can be as blind to
+        the move as the events are (``.FTSE``'s past lists). An empty list says nothing.
+        """
+        if move.joined is not None and move.listing_id in self.members(move.joined, day, past=past):
+            return True
+        left = set() if move.left is None else self.members(move.left, day, past=past)
+        return bool(left) and move.listing_id not in left
+
+    def day_of(self, move: Move) -> pd.Timestamp:
+        """The day the move took effect.
+
+        The first landed list that shows it says by when, the one before it since when; between the two, LSEG's lists
+        of the review days say at which review. A share in no index by the events may never have left (a leave event
+        that was another share's): the day of that event is tried too. No review shows it: the first list that does.
+        """
+        lists = self.landed[move.joined if move.joined is not None else move.left]  # type: ignore[index]
+        days = sorted(d for d in lists if d > move.since)
+        seen = first_day(days, lambda day: self.shows(move, day, past=False))
+        if seen is None:
+            return pd.Timestamp(dt.date.today())
+        before = max([move.since, *(d for d in days if d < seen)])
+        reviews = review_days(before, seen)
+        if move.left is None and before == move.since:
+            reviews = [move.since, *reviews]
+        on = first_day(reviews, lambda day: self.shows(move, day, past=True))
+        return seen if on is None else on
 
 
 #: A discovered market's steps on a day no month end has passed since the last full refresh: prices, their actions and
@@ -1868,7 +2371,8 @@ def load_lseg(
     """Run ``steps`` (see the module docstring); returns a report with ``complete`` False when LSEG's limit stopped it.
 
     ``since`` turns a full load into a refresh: prices, actions and share counts from that day, statements from a
-    year before it (late restatements and announcements); members and listings are always replayed in full.
+    year before it (late restatements and announcements); members and listings are always replayed in full, and a
+    share that has just joined an index is asked for its whole history (:meth:`LsegLoad.asks`).
     ``market`` is a :data:`MARKETS` code; ``steps`` default to that market's. ``indices`` limits a trial build to some
     of the market's indices (``["FTSE100"]``); ``candidates`` a discovered market's (India's) to the companies among the
     ``candidates`` largest at some month end, its requests' buckets scaled down alike (:func:`trial_market`).
@@ -1907,7 +2411,7 @@ def load_lseg(
                         load.actions(since, progress)  # the window it was asked for: read back, not asked again
                     report[f"{again}_after_{step}"] = progress.as_dict()
             report["complete"] = True
-        except ThrottledError as exc:
+        except (ThrottledError, RunawayRequestError) as exc:
             report["stopped"] = f"{exc} - run the load again later: it continues where it stopped"
             log.warning(report["stopped"])
         report["requests"] = load.client.requests
@@ -1917,473 +2421,3 @@ def load_lseg(
         report["skipped_rics"] = load.client.skipped[:50]
         run.finish(rows=load.client.requests, detail=report)
     return report
-
-
-PROBE_RICS = ["AAPL.OQ", "BRKb.N", "LIN.OQ", "LEH.N^I08"]  # a share, a share class, a company abroad, a retired one
-
-
-def probe(client: LsegClient | None = None) -> pd.DataFrame:
-    """One small request per dataset, read by the same code as the load: ``[dataset, ok, rows, detail]``.
-
-    Run before a long load: a field LSEG renamed or a parameter it no longer takes shows here in a minute, not hours
-    into the load. Nothing is stored. Stops at LSEG's daily limit, marking the rest not tried.
-    """
-    c = client or LsegClient()
-    window = {"SDate": "2024-01-01", "EDate": "2024-12-31"}
-    quarterly = {**window, **f.QUARTERLY}
-    tries: list[tuple[str, Any]] = [
-        (
-            "index members",
-            lambda: norm.memberships(
-                c.get_data(["0#.SPX"], f.SNAPSHOT_FIELDS),
-                c.get_data([".SPX"], f.EVENT_FIELDS, {"SDATE": "2024-01-01", "EDATE": "2024-06-30", "IC": "B"}),
-                "2024-01-01",
-            ),
-        ),
-        ("instruments", lambda: norm.instruments(c.get_data(PROBE_RICS, f.INSTRUMENT_FIELDS))),
-        ("classification", lambda: norm.classification(c.get_data(PROBE_RICS, f.CLASSIFICATION_FIELDS))),
-        ("domicile", lambda: norm.domicile(c.get_data(PROBE_RICS, f.DOMICILE_FIELDS)).dropna()),
-        ("prices", lambda: norm.price_bars(c.get_history(PROBE_RICS, f.HISTORY_FIELDS, "2008-09-08", "2008-09-12"))),
-        ("prices, one whole window", lambda: _whole_window(c)),
-        ("dividends", lambda: norm.dividends(c.get_data(PROBE_RICS, f.DIVIDEND_FIELDS, window))),
-        (
-            "capital changes",
-            lambda: norm.capital_changes(
-                c.get_data(
-                    ["AAPL.OQ", "NVDA.OQ"], f.CAPITAL_CHANGE_FIELDS, {"SDate": "2020-01-01", "EDate": "2024-12-31"}
-                ),
-                pd.DataFrame(columns=["ric", "trade_date", "close"]),
-            ),
-        ),
-        (
-            "share counts",
-            lambda: norm.share_counts(
-                c.get_data(PROBE_RICS, f.SHARES_FIELDS, {**window, **f.MONTHLY}),
-                c.get_data(PROBE_RICS, f.FREE_FLOAT_FIELDS, {**window, **f.MONTHLY}),
-            ),
-        ),
-        ("announcements", lambda: norm.announcements(c.get_data(PROBE_RICS, f.ANNOUNCEMENT_FIELDS, quarterly))),
-        (
-            "statements in USD",
-            lambda: norm.statements(
-                c.get_data(PROBE_RICS, f.STATEMENT_FIELDS, {**window, **f.STATEMENT_PARAMS}),
-                pd.DataFrame(columns=["ric", "period_end", "announced_at"]),
-            ),
-        ),
-        (
-            "yearly items (one field per request)",
-            lambda: norm.annual_statement(
-                c.get_data(
-                    PROBE_RICS,
-                    f.annual_fields("TR.DepreciationAmort"),
-                    {**window, **f.YEARLY_STATEMENT_PARAMS},
-                ),
-                "TR.DepreciationAmort",
-                pd.DataFrame(columns=["ric", "period_end", "announced_at"]),
-            ),
-        ),
-    ]
-    return _run_probe(c, tries)
-
-
-def _run_probe(c: LsegClient, tries: list[tuple[str, Any]]) -> pd.DataFrame:
-    """``[dataset, ok, rows, detail]`` for each try, then the allowance left; a try's exception is its detail."""
-    rows: list[dict[str, Any]] = []
-    stopped = False
-    for dataset, run in tries:
-        if stopped:
-            rows.append({"dataset": dataset, "ok": False, "rows": 0, "detail": "not tried: LSEG limit reached"})
-            continue
-        try:
-            answer = run()
-            rows.append(
-                {
-                    "dataset": dataset,
-                    "ok": len(answer) > 0,
-                    "rows": len(answer),
-                    "detail": "" if len(answer) else "no rows - check the fields",
-                }
-            )
-        except ThrottledError as exc:
-            stopped = True
-            rows.append({"dataset": dataset, "ok": False, "rows": 0, "detail": str(exc)[:200]})
-        except Exception as exc:
-            rows.append({"dataset": dataset, "ok": False, "rows": 0, "detail": f"{type(exc).__name__}: {exc}"[:300]})
-    limits = c.allowance()
-    left = None if limits is None else limits.get("daily_request_remaining")
-    rows.append(
-        {
-            "dataset": "allowance left today",
-            "ok": left is not None,
-            "rows": left or 0,
-            "detail": "Workspace did not say"
-            if limits is None
-            else f"of {limits.get('daily_request_max')} requests; "
-            f"{limits.get('daily_volume_remaining', 0) // 1000:,} of {limits.get('daily_volume_max', 0) // 1000:,} MB",
-        }
-    )
-    return pd.DataFrame(rows)
-
-
-def _whole_window(
-    c: LsegClient,
-    ric: str = "AAPL.OQ",
-    fields_: Sequence[str] = tuple(f.HISTORY_FIELDS),
-    first_year: int = 2014,
-    trading_share: float = 0.95,
-) -> pd.DataFrame:
-    """One RIC's bars (Apple's) for one price window, in one request: LSEG must answer all of it.
-
-    LSEG cuts a history at about 3,000 days; the error names the days answered, from which a shorter
-    :data:`PRICE_WINDOW_YEARS` follows. ``trading_share``: the weekdays the market trades on (India's ~15 holidays a
-    year leave 2,721 of 2009-2019's 2,869).
-    """
-    lo, hi = pd.Timestamp(first_year, 1, 1), pd.Timestamp(first_year + PRICE_WINDOW_YEARS - 1, 12, 31)
-    bars = norm.price_bars(c.get_history([ric], list(fields_), lo.date().isoformat(), hi.date().isoformat()))
-    expected = len(pd.bdate_range(lo, hi))
-    if len(bars) < trading_share * expected or bars["trade_date"].min() > lo + pd.Timedelta(days=10):
-        first = bars["trade_date"].min().date() if len(bars) else None
-        raise ValueError(
-            f"LSEG answered {len(bars)} of ~{expected} days of a {PRICE_WINDOW_YEARS}-year window (from {first}) - "
-            "shorten PRICE_WINDOW_YEARS"
-        )
-    return bars
-
-
-class ProbeExpectationError(ValueError):
-    """LSEG answered, but not what a UK load relies on (a field renamed, a currency or rule changed)."""
-
-
-def _expect(ok: object, what: str) -> None:
-    if not ok:
-        raise ProbeExpectationError(what)
-
-
-def _value(cell: object) -> float:
-    """An answer's cell as a number (LSEG's columns come typed as objects)."""
-    return float(str(cell))
-
-
-def _uk_members(c: LsegClient) -> pd.DataFrame:
-    frames = []
-    for code, chain in f.UK_MEMBERSHIP_CHAINS.items():
-        snapshot = c.get_data([f"0#{chain}"], f.SNAPSHOT_FIELDS)
-        _expect(len(snapshot) >= 90, f"{chain}: {len(snapshot)} members today")
-        events = c.get_data([chain], f.EVENT_FIELDS, {"SDATE": START, "EDATE": dt.date.today().isoformat(), "IC": "B"})
-        spells = norm.memberships(snapshot, events, START).assign(index=code)
-        _expect(len(events) > 0 and pd.to_datetime(events["Date"]).min().year <= 2006, f"{chain}: events from 2006")
-        frames.append(spells)
-    out = pd.concat(frames, ignore_index=True)
-    abroad = sorted(out.loc[out["ric"].map(rics.exchange_mic) != "XLON", "ric"].unique())
-    _expect(not abroad, f"members not on the London Stock Exchange: {abroad[:10]}")
-    return out
-
-
-def _uk_closes(c: LsegClient) -> pd.DataFrame:
-    bars = c.get_history(["VOD.L", "CS.L^D07"], f.UK_HISTORY_FIELDS, "2006-03-01", "2006-03-07")
-    _expect(set(bars["Instrument"]) == {"VOD.L", "CS.L^D07"}, "official closes of a live and a retired RIC")
-    _expect(bars["OFF_CLOSE"].notna().all(), "OFF_CLOSE blank")
-    return bars
-
-
-def _uk_currency(c: LsegClient) -> pd.DataFrame:
-    days = {**f.DAILY_PARAMS, "SDate": "2026-10-19", "EDate": "2026-10-23"}
-    px = c.get_data(["VOD.L"], f.PRICE_CURRENCY_FIELDS, days)
-    _expect(set(px["Currency"].dropna()) == {"GBp"}, f"prices in {set(px['Currency'].dropna())}, not pence")
-    return px
-
-
-def _uk_codes(c: LsegClient) -> pd.DataFrame:
-    attrs = norm.instruments(c.get_data(["VOD.L", "SJP.L"], f.INSTRUMENT_FIELDS))
-    _expect(attrs["isin"].notna().all() and attrs["sedol"].notna().all(), "ISIN and SEDOL")
-    _expect(attrs["cusip"].isna().all(), "a London share with a CUSIP")
-    raw = c.get_data(["SJP.L"], ["TR.ExchangeTicker"])
-    _expect(raw.iloc[0, -1] == "STJ", "St James's Place's exchange ticker is STJ, not its RIC's root")
-    return attrs
-
-
-def _uk_companies(c: LsegClient) -> pd.DataFrame:
-    raw = c.get_data(["GLEN.L", "SMT.L", "HICL.L"], f.UK_COMPANY_FIELDS)
-    out = raw.rename(columns={"Instrument": "ric", **f.UK_COMPANY_COLUMNS}).set_index("ric")
-    _expect(out.loc["GLEN.L", "incorporated"] == "JE", "Glencore incorporated in Jersey")
-    _expect(out.loc["SMT.L", "trbc_industry"] == f.INVESTMENT_TRUST_INDUSTRY, "Scottish Mortgage an investment trust")
-    _expect(out.loc["HICL.L", "trbc_industry"] == f.CLOSED_END_FUND_INDUSTRY, "HICL a closed-end fund")
-    _expect(out["permid"].notna().all(), "PermIDs")
-    return out
-
-
-def _uk_dividends(c: LsegClient) -> pd.DataFrame:
-    raw = c.get_data(["SHEL.L"], f.DIVIDEND_CURRENCY_FIELDS, {"SDate": "2024-01-01", "EDate": "2024-12-31"})
-    _expect(set(raw["Currency"].dropna()) == {"GBP"}, f"Shell's London dividends in {set(raw['Currency'])}")
-    return raw
-
-
-def _uk_first_reported(c: LsegClient) -> pd.DataFrame:
-    item = ["TR.F.TotRevenue.periodenddate", "TR.F.TotRevenue", "TR.F.NetIncAfterMinIntr"]
-    window = {"SDate": "2013-01-01", "EDate": "2015-12-31"}  # a period is in the window by its announcement
-    halves = c.get_data(["TSCO.L"], item, {**window, **f.UK_STATEMENT_PARAMS})
-    years = c.get_data(["TSCO.L"], item, {**window, **f.UK_YEARLY_PARAMS})
-    restated = c.get_data(["TSCO.L"], item, {**window, **f.UK_YEARLY_PARAMS, "ReportingState": "Rsdt"})
-    revenue = halves.columns[2]
-    h = halves.set_index(pd.to_datetime(halves["Period End Date"]))[revenue].astype(float)
-    y = years.set_index(pd.to_datetime(years["Period End Date"]))
-    fy = pd.Timestamp("2015-02-28")
-    _expect(abs(h.loc["2014-08-23"] + h.loc[fy] - _value(y.loc[fy, revenue])) < 1e6, "two halves make the year")
-    net = years.columns[3]
-    orig = _value(y.loc["2013-02-23", net])
-    rsdt = _value(restated.set_index(pd.to_datetime(restated["Period End Date"])).loc["2013-02-23", net])
-    _expect(orig != rsdt, f"Tesco's FY2013 net income as first reported ({orig:,.0f}) equals its restated one")
-    return halves
-
-
-def _uk_estimates(c: LsegClient) -> pd.DataFrame:
-    fields_ = ["TR.EPSMean", "TR.EPSMean.calcdate"]
-    months = {"SDate": "2015-01-01", "EDate": "2015-03-31", "Frq": "M", "Period": "FY1"}
-    own = c.get_data(["SHEL.L"], fields_, months)
-    gbp = c.get_data(["SHEL.L"], fields_, {**months, "Curn": "GBP"})
-    rate = _value(own.iloc[0, 1]) / _value(gbp.iloc[0, 1])
-    _expect(1.4 < rate < 1.6, f"dollars per pound {rate:.3f} in January 2015 (that month's rate is ~1.51)")
-    return gbp
-
-
-def _uk_levels(c: LsegClient) -> pd.DataFrame:
-    bars = c.get_history(list(f.UK_LEVELS.values()), ["TRDPRC_1"], "2005-01-04", "2005-01-07")
-    _expect(set(bars["Instrument"]) == set(f.UK_LEVELS.values()), "total-return levels from 2005")
-    return bars
-
-
-def probe_uk(client: LsegClient | None = None) -> pd.DataFrame:
-    """What a London (FTSE UK) load relies on, one small request each: ``[dataset, ok, rows, detail]``.
-
-    Each try checks a fact recorded in ``fields`` (London section) - not only that rows came back - so a change at LSEG
-    shows here before a load is built on it. Nothing is stored; ~20 requests.
-    """
-    c = client or LsegClient()
-    tries: list[tuple[str, Any]] = [
-        ("members: FTSE 100 / 250 / SmallCap since 2000", lambda: _uk_members(c)),
-        ("official closes (live and retired)", lambda: _uk_closes(c)),
-        ("prices in pence", lambda: _uk_currency(c)),
-        ("codes: ISIN, SEDOL, exchange ticker", lambda: _uk_codes(c)),
-        ("company: PermID, incorporation, closed-end funds", lambda: _uk_companies(c)),
-        ("dividends in pounds", lambda: _uk_dividends(c)),
-        ("half-years as first reported", lambda: _uk_first_reported(c)),
-        ("estimates in pounds at each month's rate", lambda: _uk_estimates(c)),
-        ("total-return levels", lambda: _uk_levels(c)),
-    ]
-    return _run_probe(c, tries)
-
-
-#: A live share and a retired one (HDFC Ltd, merged into HDFC Bank in July 2023).
-IN_PROBE_RICS = ["RELI.NS", "HDFC.NS^G23"]
-
-
-def _in_listed(c: LsegClient) -> pd.DataFrame:
-    raw = c.get_data([f.IN_SCREEN], f.IN_SCREEN_FIELDS)
-    shares = norm.nse_shares(raw)
-    _expect(len(raw) >= 3000, f"the screen lists {len(raw)} NSE RICs")
-    _expect(len(shares) >= 3000, f"{len(shares)} of them ordinary shares")
-    kinds = set(raw.loc[raw["Instrument"].isin(shares["ric"]), "Instrument Type Code"].dropna())
-    _expect({"ORD", "FULLPAID"} <= kinds, f"ordinary shares typed {sorted(kinds)[:6]}")
-    return shares
-
-
-def _in_delisted(c: LsegClient) -> pd.DataFrame:
-    raw = c.search(
-        f.IN_SEARCH_VIEW, f.IN_SEARCH_SELECT, f.IN_SEARCH_FILTER.format(lo="2023-01-01", hi="2024-01-01"), 500
-    )
-    _expect(len(raw) < 500, f"a year's retired shares fill a search ({len(raw)} rows): futures are back in it")
-    shares = norm.delisted_shares(raw)
-    _expect("HDFC.NS^G23" in set(shares["ric"]), "HDFC Ltd (retired July 2023) among the retired shares")
-    _expect("HDFCau.NS^G23" not in set(shares["ric"]), "an auction book taken for a share line")
-    return shares
-
-
-def _in_isin_names_its_ric(c: LsegClient) -> pd.DataFrame:
-    raw = c.get_data(["INE001A01036"], ["TR.RIC"])
-    _expect(len(raw) == 1 and raw.iloc[0, -1] == "HDFC.NS^G23", f"HDFC's ISIN names {raw.iloc[:, -1].tolist()}")
-    return raw
-
-
-def _in_codes(c: LsegClient) -> pd.DataFrame:
-    attrs = norm.instruments(c.get_data(IN_PROBE_RICS, f.INSTRUMENT_FIELDS)).set_index("ric")
-    _expect(attrs.loc["RELI.NS", "ticker"] == "RELIANCE", f"Reliance's NSE symbol {attrs.loc['RELI.NS', 'ticker']}")
-    _expect(attrs["isin"].notna().all() and attrs["cusip"].isna().all(), "ISINs and no CUSIPs")
-    _expect(attrs.loc["RELI.NS", "sedol"] is not None, "Reliance's SEDOL")
-    _expect(set(attrs["currency"]) == {"INR"}, f"priced in {set(attrs['currency'])}")
-    return attrs
-
-
-def _in_isin_history(c: LsegClient) -> pd.DataFrame:
-    days = {"SDate": START, "EDate": dt.date.today().isoformat()}
-    held = norm.isin_history(c.get_data(["ASPN.NS"], f.ISIN_HISTORY_FIELDS, days))
-    _expect(held["isin"].tolist() == ["INE021A01018", "INE021A01026"], f"Asian Paints' ISINs {held['isin'].tolist()}")
-    _expect(held["valid_from"].iloc[-1] == pd.Timestamp("2013-07-29"), "its ISIN changed on 2013-07-29")
-    return held
-
-
-def _in_companies(c: LsegClient) -> pd.DataFrame:
-    out = norm.companies(c.get_data(IN_PROBE_RICS, f.UK_COMPANY_FIELDS)).set_index("ric")
-    _expect(out["permid"].notna().all(), "PermIDs")
-    _expect(set(out["incorporated"]) == {"IN"}, f"incorporated in {set(out['incorporated'])}")
-    sectors = norm.classification(c.get_data(IN_PROBE_RICS, f.CLASSIFICATION_FIELDS)).set_index("ric")
-    _expect(sectors["sector"].notna().all(), "a sector for a live and a retired share")
-    return out
-
-
-def _in_closes(c: LsegClient) -> pd.DataFrame:
-    bars = c.get_history(IN_PROBE_RICS, [*f.IN_HISTORY_FIELDS, "TRDPRC_1"], "2006-03-01", "2006-03-07")
-    _expect(set(bars["Instrument"]) == set(IN_PROBE_RICS), "official closes of a live and a retired RIC")
-    _expect(bars["OFF_CLOSE"].notna().all(), "OFF_CLOSE blank")
-    last = bars["TRDPRC_1"] if "TRDPRC_1" in bars.columns else pd.Series(dtype=float)
-    _expect(last.isna().all(), "TRDPRC_1 answers for India: the last trade could be asked")
-    return bars
-
-
-def _in_adjusted_closes(c: LsegClient) -> pd.DataFrame:
-    """``TR.PriceClose`` is adjusted for India even unadjusted - but equals the official close after the last change."""
-
-    def daily(rics_: list[str], lo: str, hi: str) -> pd.DataFrame:
-        raw = c.get_data(rics_, f.DAILY_FIELDS, {"SDate": lo, "EDate": hi, **f.DAILY_PARAMS})
-        return norm.daily_prices(raw, lo, hi)[["ric", "trade_date", "close"]]
-
-    def official(rics_: list[str], lo: str, hi: str) -> pd.DataFrame:
-        return norm.price_bars(c.get_history(rics_, f.IN_HISTORY_FIELDS, lo, hi))[["ric", "trade_date", "close"]]
-
-    old = daily(["RELI.NS"], "2000-01-03", "2000-01-05").merge(
-        official(["RELI.NS"], "2000-01-03", "2000-01-05"), on=["ric", "trade_date"], suffixes=("", "_official")
-    )
-    _expect(not old.empty, "Reliance's closes of January 2000")
-    ratio = float((old["close"] / old["close_official"]).median())
-    _expect(ratio < 0.2, f"TR.PriceClose of 2000 is {ratio:.3f} of the official close: no longer adjusted")
-    pair = ["RELI.NS", "INFY.NS"]  # after their last capital changes (Reliance's bonus of 2024-10-28)
-    agreeing = norm.closes_agree(daily(pair, "2025-11-03", "2025-11-14"), official(pair, "2025-11-03", "2025-11-14"))
-    _expect(agreeing == set(pair), f"after the last capital change TR.PriceClose equals OFF_CLOSE only for {agreeing}")
-    return old
-
-
-def _in_dividends(c: LsegClient) -> pd.DataFrame:
-    raw = c.get_data(["RELI.NS"], f.DIVIDEND_CURRENCY_FIELDS, {"SDate": "2023-01-01", "EDate": "2024-12-31"})
-    out = norm.dividends(raw)
-    _expect(len(out) >= 2 and set(out["currency"]) == {"INR"}, f"Reliance's dividends in {set(out['currency'])}")
-    return out
-
-
-def _in_bonus_issues(c: LsegClient) -> pd.DataFrame:
-    raw = c.get_data(["RELI.NS"], f.UK_CAPITAL_CHANGE_FIELDS, {"SDate": "2017-01-01", "EDate": "2024-12-31"})
-    closes = pd.concat(
-        [
-            norm.price_bars(c.get_history(["RELI.NS"], ["OFF_CLOSE"], lo, hi))
-            for lo, hi in (("2017-09-01", "2017-09-12"), ("2024-10-22", "2024-10-31"))
-        ]
-    )[["ric", "trade_date", "close"]]
-    changes = norm.capital_changes(
-        raw, closes, columns=f.UK_CAPITAL_CHANGE_COLUMNS, confirm_share=IN.split_confirm_share
-    )
-    bonus = changes[(changes["action_type"] == "split") & changes["verified"]]
-    found = {(d.date().isoformat(), round(float(r), 3)) for d, r in zip(bonus["ex_date"], bonus["ratio"], strict=True)}
-    expected = {("2017-09-07", 2.0), ("2024-10-28", 2.0)}
-    _expect(expected <= found, f"Reliance's 1:1 bonus issues, confirmed by the price: {sorted(found)}")
-    return changes
-
-
-def _in_counts(c: LsegClient) -> pd.DataFrame:
-    window = {"SDate": "2017-06-01", "EDate": "2017-12-31", **f.MONTHLY}
-    counts = norm.share_counts(
-        c.get_data(IN_PROBE_RICS, f.SHARES_FIELDS, window), c.get_data(IN_PROBE_RICS, f.FREE_FLOAT_FIELDS, window)
-    )
-    kinds = counts.groupby("ric")["kind"].nunique()
-    _expect(len(kinds) == 2 and (kinds == 2).all(), "counts and floats of a live and a retired RIC")
-    own = counts[(counts["ric"] == "RELI.NS") & (counts["kind"] == "outstanding")].set_index("as_of_date")["shares"]
-    doubled = float(own.loc["2017-09"].iloc[0] / own.loc["2017-08"].iloc[0])
-    _expect(1.9 < doubled < 2.1, f"Reliance's count after the 2017 bonus x{doubled:.2f}")
-    return counts
-
-
-def _in_company_values(c: LsegClient) -> pd.DataFrame:
-    """The screen ranks by ``TR.CompanyMarketCap``: it must be the official close times the line's own count."""
-    window = {"SDate": "2017-08-01", "EDate": "2017-10-31", **f.MONTHLY}
-    values = norm.company_values(c.get_data(IN_PROBE_RICS, f.IN_CAP_FIELDS, window))
-    counts = norm.share_counts(c.get_data(IN_PROBE_RICS, f.SHARES_FIELDS, window), pd.DataFrame())
-    closes = norm.price_bars(c.get_history(IN_PROBE_RICS, ["OFF_CLOSE"], "2017-08-01", "2017-10-31"))
-    built = closes.rename(columns={"trade_date": "as_of_date"}).merge(counts, on=["ric", "as_of_date"])
-    both = values.merge(built.assign(own=built["close"] * built["shares"]), on=["ric", "as_of_date"])
-    _expect(both["ric"].nunique() == 2, "company values of a live and a retired RIC on a count's day")
-    worst = float((both["value"] / both["own"] - 1).abs().max())
-    _expect(worst < 0.03, f"TR.CompanyMarketCap differs from close x own count by {worst:.1%}")
-    return both
-
-
-def _in_first_reported(c: LsegClient) -> pd.DataFrame:
-    item = ["TR.F.TotRevenue.periodenddate", "TR.F.TotRevenue", "TR.F.NetIncAfterMinIntr"]
-    window = {"SDate": "2014-01-01", "EDate": "2016-12-31"}
-    quarters = c.get_data(["RELI.NS"], item, {**window, **f.IN_STATEMENT_PARAMS})
-    years = c.get_data(["RELI.NS"], item, {**window, **f.IN_YEARLY_PARAMS})
-    restated = c.get_data(["RELI.NS"], item, {**window, **f.IN_YEARLY_PARAMS, "ReportingState": "Rsdt"})
-    net = quarters.columns[3]
-
-    def by_end(frame: pd.DataFrame) -> pd.Series:
-        return frame.set_index(pd.to_datetime(frame["Period End Date"]))[net].astype(float)
-
-    q, y, r = by_end(quarters), by_end(years), by_end(restated)
-    fy2015 = float(q.loc["2014-04-01":"2015-03-31"].sum())
-    _expect(len(q.loc["2014-04-01":"2015-03-31"]) == 4, "Reliance's four quarters of FY2015, the fourth too")
-    _expect(abs(fy2015 / y.loc["2015-03-31"] - 1) < 0.005, "the quarters as first reported add up to the year")
-    _expect(y.loc["2016-03-31"] != r.loc["2016-03-31"], "FY2016 as first reported equals its restatement")
-    return quarters
-
-
-def _in_estimates(c: LsegClient) -> pd.DataFrame:
-    fields_ = ["TR.EPSMean", "TR.EPSMean.calcdate"]
-    months = {"SDate": "2015-01-01", "EDate": "2015-03-31", "Frq": "M", "Period": "FY1"}
-    own = c.get_data(["RELI.NS"], fields_, months)
-    inr = c.get_data(["RELI.NS"], fields_, {**months, "Curn": "INR"})
-    ratio = _value(own.iloc[0, 1]) / _value(inr.iloc[0, 1])
-    _expect(abs(ratio - 1) < 1e-6, f"Reliance's EPS consensus in rupees is {ratio:.4f} of its own")
-    return inr
-
-
-def _in_levels(c: LsegClient) -> pd.DataFrame:
-    levels = list(f.IN_LEVELS.values())
-    # lseg-data pads a RIC without data with blank rows on the others' days: a level answered is one with a close
-    bars = norm.price_bars(c.get_history(levels, ["TRDPRC_1"], "2006-01-02", "2006-01-06"))
-    answered = set(bars["ric"])
-    _expect(answered == set(levels) - {".NIMI150"}, f"levels of 2006 answered for {sorted(answered)}")
-    rate = norm.fx_bars(c.get_history(["INR="], f.FX_HISTORY_FIELDS, "2000-01-03", "2000-01-07"), {"INR=": False})
-    _expect(not rate.empty and 1 / 60 < rate["close"].iloc[0] < 1 / 30, "a rupee in dollars in January 2000")
-    return bars
-
-
-def _in_no_members(c: LsegClient) -> pd.DataFrame:
-    raw = c.get_data(["0#.NIFTY500"], f.SNAPSHOT_FIELDS)
-    _expect(raw.empty, f"LSEG lists {len(raw)} Nifty 500 members: India's universe could follow the index")
-    return pd.DataFrame({"members": [0]})
-
-
-def probe_in(client: LsegClient | None = None) -> pd.DataFrame:
-    """What an India (NSE) load relies on, one small request each: ``[dataset, ok, rows, detail]``.
-
-    Each try checks a fact recorded in ``fields`` (India section), so a change at LSEG shows here before a load is built
-    on it. Nothing is stored; ~40 requests. The last try passes when LSEG has *no* Nifty membership - the reason the
-    universe is derived (:func:`~equity_research.ingest.membership.rank_segments`).
-    """
-    c = client or LsegClient()
-    tries: list[tuple[str, Any]] = [
-        ("listed shares: the NSE screen", lambda: _in_listed(c)),
-        ("delisted shares: the search", lambda: _in_delisted(c)),
-        ("an ISIN names its retired RIC", lambda: _in_isin_names_its_ric(c)),
-        ("codes: ISIN, SEDOL, NSE symbol, rupees", lambda: _in_codes(c)),
-        ("ISINs dated through a face-value split", lambda: _in_isin_history(c)),
-        ("companies: PermID, incorporation, sector", lambda: _in_companies(c)),
-        ("official closes (live and retired)", lambda: _in_closes(c)),
-        ("prices, one whole window", lambda: _whole_window(c, "RELI.NS", f.IN_HISTORY_FIELDS, 2009, 0.92)),
-        ("TR.PriceClose: adjusted, then equal to the official close", lambda: _in_adjusted_closes(c)),
-        ("dividends in rupees", lambda: _in_dividends(c)),
-        ("bonus issues confirmed by the price", lambda: _in_bonus_issues(c)),
-        ("share counts and free float", lambda: _in_counts(c)),
-        ("company value = official close x own count", lambda: _in_company_values(c)),
-        ("quarters as first reported add up to the year", lambda: _in_first_reported(c)),
-        ("estimates in rupees", lambda: _in_estimates(c)),
-        ("index levels and the rupee", lambda: _in_levels(c)),
-        ("no Nifty membership (the universe is derived)", lambda: _in_no_members(c)),
-    ]
-    return _run_probe(c, tries)

@@ -110,10 +110,11 @@ def _guarded(monkeypatch: pytest.MonkeyPatch, counter: _Counter) -> LsegClient:
     client = LsegClient(pause_seconds=0.0, watch_seconds=0.01, max_retries=3)
     monkeypatch.setattr(client, "allowance", counter.allowance)
     monkeypatch.setattr(client, "close", lambda: None)
+    monkeypatch.setattr(client, "_ensure_session", lambda: None)
     return client
 
 
-def test_a_call_that_keeps_costing_without_an_answer_is_stopped_and_not_retried(
+def test_a_call_that_keeps_costing_without_an_answer_is_stopped_and_asked_once_more(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     counter, release, calls = _Counter(), threading.Event(), []
@@ -128,7 +129,16 @@ def test_a_call_that_keeps_costing_without_an_answer_is_stopped_and_not_retried(
     with pytest.raises(RunawayRequestError, match="no answer"):
         client._call(runaway, "revisions as a history")
     release.set()
-    assert len(calls) == 1  # asking again would only run away again
+    assert len(calls) == 2  # a question never answered: no third time
+
+    calls.clear()
+    release.clear()
+
+    def slow_once() -> Any:
+        return runaway() if not calls else pd.DataFrame({"a": [1]})
+
+    assert client._call(slow_once, "closes asked at night")["a"].tolist() == [1]
+    release.set()
 
 
 def test_a_call_that_answers_or_fails_is_passed_through(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -157,10 +167,16 @@ def test_a_refresh_asks_only_the_month_ends_it_lacks(monkeypatch: pytest.MonkeyP
 
     monkeypatch.setattr(load_estimates_module, "load_estimates", load)
     monkeypatch.setattr(load_estimates_module, "newest_estimate", lambda engine, market: dt.date(2026, 9, 30))
+    monkeypatch.setattr(load_estimates_module, "joiner_rics", lambda engine, market, since: [])
     quiet = load_estimates_module.refresh_estimates(cast(Engine, None), today=dt.date(2026, 10, 30))
     assert asked == [] and quiet["complete"] and "up_to_date" in quiet  # September is held; October not closed
     load_estimates_module.refresh_estimates(cast(Engine, None), today=dt.date(2026, 11, 3))
     assert asked[-1]["since"] == dt.date(2026, 10, 1) and asked[-1]["end"] == "2026-10-31"
+    # a share that joined an index is not left without estimates until the month closes
+    monkeypatch.setattr(load_estimates_module, "joiner_rics", lambda engine, market, since: ["NEW.N"])
+    load_estimates_module.refresh_estimates(cast(Engine, None), today=dt.date(2026, 10, 30))
+    assert asked[-1]["since"] == dt.date(2026, 10, 1) and asked[-1]["end"] == "2026-09-30"
+    assert asked[-1]["steps"] == ("consensus", "actuals")
     monkeypatch.setattr(load_estimates_module, "newest_estimate", lambda engine, market: None)
     load_estimates_module.refresh_estimates(cast(Engine, None), today=dt.date(2026, 11, 3))
     assert asked[-1]["since"] is None  # nothing held yet: the whole history

@@ -11,7 +11,6 @@ import logging
 import threading
 import time
 from pathlib import Path
-from typing import Any
 
 import requests
 
@@ -37,7 +36,8 @@ class SecClient:
         ua = user_agent or get_settings().sec_user_agent
         if not ua or "@" not in ua:
             raise RuntimeError(
-                "the SEC requires a contact in the User-Agent: set EQR_SEC_USER_AGENT or keyring sec_user_agent"
+                "the SEC asks who is downloading: set EQR_SEC_USER_AGENT='Your Name you@example.com' in .env "
+                "(or keyring sec_user_agent)"
             )
         self._session = requests.Session()
         self._session.headers.update({"User-Agent": ua, "Accept-Encoding": "gzip, deflate"})
@@ -75,10 +75,6 @@ class SecClient:
             resp.raise_for_status()
             return resp
         raise RuntimeError(f"SEC {url}: still failing after {self._max_retries} attempts")
-
-    def get_json(self, url: str) -> Any:
-        """Parsed JSON."""
-        return self.get(url).json()
 
     def download(self, url: str, path: Path, *, chunk_bytes: int = 8 << 20) -> Path:
         """Stream ``url`` to ``path`` (via ``path.part``, renamed when complete)."""

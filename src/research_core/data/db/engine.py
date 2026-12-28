@@ -6,7 +6,8 @@ import dataclasses
 import logging
 import re
 import time
-from functools import lru_cache
+from functools import lru_cache, partial
+from typing import Any
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Engine
@@ -41,7 +42,11 @@ def connection_url(db: DatabaseSettings) -> sa.URL:
 
 
 def make_engine(db: DatabaseSettings, *, wake_attempts: int = 6) -> Engine:
-    """An engine with fast bulk inserts; waits for a paused serverless database to resume."""
+    """An engine with fast bulk inserts; waits for a paused serverless database to resume.
+
+    It waits when it is made and on every new connection after (:func:`connect_waiting`): a notebook that computes for
+    an hour between two writes finds the database paused - or resuming - when it next registers a run.
+    """
     engine = sa.create_engine(
         connection_url(db),
         connect_args={"timeout": LOGIN_TIMEOUT},
@@ -50,8 +55,29 @@ def make_engine(db: DatabaseSettings, *, wake_attempts: int = 6) -> Engine:
         pool_recycle=1800,
         use_insertmanyvalues=False,
     )
+    sa.event.listen(engine, "do_connect", partial(connect_waiting, attempts=wake_attempts))
     wake(engine, attempts=wake_attempts)
     return engine
+
+
+def connect_waiting(
+    dialect: Any, record: Any, cargs: tuple[Any, ...], cparams: dict[str, Any], *, attempts: int = 6
+) -> Any:
+    """The engine's ``do_connect``: a new DBAPI connection, waiting while a serverless database resumes.
+
+    A login refused with one of :data:`RESUME_ERROR_CODES` is tried again every 20 seconds, ``attempts`` times in all
+    (2026-12-24: two notebooks on Azure failed with 40613 an hour into their runs, the database back 24 seconds
+    later); any other error is raised at once.
+    """
+    for attempt in range(1, attempts + 1):
+        try:
+            return dialect.connect(*cargs, **cparams)
+        except Exception as exc:  # the driver's own error class (pyodbc.Error), before SQLAlchemy wraps it
+            if attempt == attempts or not any(code in str(exc) for code in RESUME_ERROR_CODES):
+                raise
+            log.info("database is resuming - connection retry %d/%d in 20s", attempt, attempts)
+            time.sleep(20)
+    raise AssertionError("unreachable")  # the loop returns or raises
 
 
 def wake(engine: Engine, *, attempts: int = 6) -> None:
@@ -102,4 +128,4 @@ def describe(url: sa.URL) -> str:
     return f"{url.host}/{url.database}"
 
 
-__all__ = ["connection_url", "describe", "get_engine", "make_engine"]
+__all__ = ["connect_waiting", "connection_url", "describe", "get_engine", "make_engine"]

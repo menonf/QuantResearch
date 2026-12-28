@@ -11,7 +11,9 @@
 * **A call that keeps costing without answering is stopped.** lseg-data re-sends some requests on its own until an
   answer comes - for estimate revision counts asked as a history, none ever does, and one such call cost ~1,000
   requests (2026-10-30). While a call is open the client watches Workspace's count; past the call's own cost plus
-  :data:`RUNAWAY_MARGIN` it closes the session and raises :class:`RunawayRequestError`.
+  :data:`RUNAWAY_MARGIN` it closes the session and asks once more in a new one: at night a plain question goes
+  unanswered now and then (three RICs' closes, 2026-12-28; answered in 7 s minutes later). Left unanswered twice, it
+  raises :class:`RunawayRequestError`, and the load stops there as at the daily limit: run again, it goes on.
 * **What LSEG counts**: ``get_history`` asks once *per RIC* (lseg-data calls one URL per instrument), so a history of
   50 RICs costs 50 of the day's requests; ``get_data`` asks once for all its RICs. ``lseg_requests`` counts the
   day's cost that way, and before each call the client reads what is left of the allowance from Workspace
@@ -26,6 +28,7 @@ import queue
 import socket
 import threading
 import time
+import warnings
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -197,6 +200,9 @@ class LsegClient:
     def _ensure_session(self) -> Any:
         import lseg.data as ld  # noqa: PLC0415 - optional dependency, loaded only when LSEG is used
 
+        # lseg-data warns about its own use of pandas at every answer: 11,900 times in one build's log
+        warnings.filterwarnings("ignore", category=FutureWarning, module=r"lseg\.")
+
         if self._open:
             return ld
         port = workspace_port()
@@ -220,6 +226,7 @@ class LsegClient:
 
     def _call(self, request: Any, what: str, cost: int = 1) -> pd.DataFrame:
         """One answer, retried on transient errors; ``cost``: LSEG requests each attempt uses."""
+        unanswered = False
         for attempt in range(1, self._max_retries + 1):
             time.sleep(self._pause)
             self._check_allowance(cost, what)
@@ -228,8 +235,13 @@ class LsegClient:
             try:
                 frame = self._watched(request, what, cost)
                 return frame if isinstance(frame, pd.DataFrame) else pd.DataFrame()
-            except RunawayRequestError:
-                raise  # asking again would run away again
+            except RunawayRequestError as exc:
+                if unanswered or attempt == self._max_retries:
+                    raise  # a question LSEG never answers
+                unanswered = True
+                log.warning("%s - asked once more in a new session", exc)
+                time.sleep(30.0 * self._pause)
+                self._ensure_session()
             except Exception as exc:
                 if is_throttled(exc):
                     raise ThrottledError(f"LSEG limit reached ({what}): {str(exc)[:160]}") from exc

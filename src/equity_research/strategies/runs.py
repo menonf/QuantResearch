@@ -183,31 +183,6 @@ def registered_runs(engine: Engine, family: str | None = None) -> pd.DataFrame:
     return rows
 
 
-def newest_by_score(rows: pd.DataFrame) -> pd.DataFrame:
-    """``score x metric`` from registry ``rows`` (``run_id``, ``config_json``, ``metrics_json``), newest run each.
-
-    A score is named by the config's first factor (``"ml:knn"`` -> ``knn``): one family's runs that differ only in the
-    score - each learner of a study - side by side, a configuration run again shown once, as last run.
-    """
-    if rows.empty:
-        return pd.DataFrame()
-    named = rows.assign(
-        score=rows["config_json"].map(lambda c: str(json.loads(c)["factors"][0][0]).removeprefix("ml:"))
-    )
-    last = named.sort_values("run_id").drop_duplicates("score", keep="last")
-    metrics = [{"run_id": int(r["run_id"]), **json.loads(r["metrics_json"] or "{}")} for _, r in last.iterrows()]
-    return pd.DataFrame(metrics, index=pd.Index(last["score"], name="score"))
-
-
-def score_metrics(engine: Engine, family: str) -> pd.DataFrame:
-    """``score x metric``: each score's newest registered run in ``family`` (:func:`newest_by_score`)."""
-    r = schema.research_run
-    query = sa.select(r.c.run_id, r.c.config_json, r.c.metrics_json).where(r.c.family == family)
-    with engine.connect() as conn:
-        rows = pd.DataFrame(conn.execute(query).mappings().all(), columns=list(query.selected_columns.keys()))
-    return newest_by_score(rows)
-
-
 def load_run(engine: Engine, run_id: int | None = None, *, family: str | None = None) -> RegisteredRun:
     """The registered run ``run_id``, or ``family``'s latest; both given, they must agree (:func:`choose_run`)."""
     r = schema.research_run

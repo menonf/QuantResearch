@@ -197,10 +197,11 @@ def load_universe_data(
         [universe],
     )
     if components.empty:
-        # name the folder: an empty cache is usually a kernel started without EQR_DB_NAME, reading another database's
+        # name the command and the folder: the cache was never built, or a kernel started without EQR_DB_TARGET reads
+        # another database's
         raise KeyError(
-            f"universe {universe!r} is not in the cache at {cache.path} - sync it first, or set EQR_DB_SERVER and "
-            "EQR_DB_NAME for the database whose cache you meant"
+            f"universe {universe!r} is not in the research cache at {cache.path}. Build the cache from the database "
+            "once, in a terminal: uv run eqr sync-cache - or, if this is another database's folder, set EQR_DB_TARGET"
         )
     prefs = vendor_preferences()
     price_vendors = price_vendors or prefs.prices

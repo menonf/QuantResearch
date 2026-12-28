@@ -16,11 +16,14 @@ dependencies = [
     "pyarrow>=18",
     "pycountry>=26.2.16",
     "pyodbc>=5.2",
+    "pypdf>=5.0",
+    "python-dotenv>=1.0",
     "requests>=2.32",
     "scikit-learn>=1.5",
     "sqlalchemy>=2.0.36",
     "statsmodels>=0.15.0",
     "typer>=0.15",
+    "xlrd>=2.0",
 ]
 
 [project.scripts]
@@ -115,9 +118,10 @@ strict = true
 mypy_path = "src"
 files = ["src", "tests"]  # the tests are code too
 warn_unreachable = true
+untyped_calls_exclude = ["IPython"]  # display and Markdown carry no types
 
 [[tool.mypy.overrides]]
-module = ["pyodbc", "duckdb.*", "pyarrow.*", "keyring.*", "lseg.*", "norgatedata.*", "pycountry.*", "sklearn.*", "statsmodels.*", "lightgbm.*", "optuna.*", "scipy.*"]
+module = ["pyodbc", "duckdb.*", "pyarrow.*", "keyring.*", "lseg.*", "norgatedata.*", "pycountry.*", "sklearn.*", "statsmodels.*", "lightgbm.*", "optuna.*", "scipy.*", "xlrd.*"]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]
@@ -127,3 +131,7 @@ markers = [
     "integration: needs the database (deselect with -m 'not integration')",
 ]
 addopts = "-m 'not integration'"
+filterwarnings = [
+    # pandas' own Timedelta arithmetic under the newest numpy: nothing here can change it
+    "ignore:The 'generic' unit for NumPy timedelta:DeprecationWarning",
+]

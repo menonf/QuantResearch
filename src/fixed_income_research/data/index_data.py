@@ -47,6 +47,8 @@ RATINGS = (
 )  # fmt: skip
 #: The broad rating bands, best first: a notch's letters, with everything below B together (CCC to D: distressed).
 BANDS = ("AAA", "AA", "A", "BBB", "BB", "B", "CCC and below")
+#: What the readers say of an index they do not find. The equity refresh does not build the bonds' cache.
+NOT_IN_CACHE = "no bond index {code!r} in the cache: run `fir sync-cache` (its files are loaded by `fir load-ice`)"
 
 
 @dataclass(frozen=True)
@@ -142,7 +144,7 @@ def bond_rows(
     """
     found = cache.query("SELECT index_id FROM fixed_income.index_definition WHERE code = ?", [code])
     if found.empty:
-        raise KeyError(f"no bond index {code!r} in the cache: load its files and sync the cache")
+        raise KeyError(NOT_IN_CACHE.format(code=code))
     window = ("AND c.as_of_date >= ? " if start else "") + ("AND c.as_of_date <= ? " if end else "")
     params: list[object] = [
         int(found["index_id"].iloc[0]),
@@ -183,7 +185,7 @@ def load_index_data(
     """The panels of index ``code`` over ``start..end`` (all its months by default), from ``vendor``'s files."""
     found = cache.query("SELECT index_id FROM fixed_income.index_definition WHERE code = ?", [code])
     if found.empty:
-        raise KeyError(f"no bond index {code!r} in the cache: load its files and sync the cache")
+        raise KeyError(NOT_IN_CACHE.format(code=code))
     index_id = int(found["index_id"].iloc[0])
     window = ("AND c.as_of_date >= ? " if start else "") + ("AND c.as_of_date <= ? " if end else "")
     params: list[object] = [index_id, vendor, *([start] if start else []), *([end] if end else [])]

@@ -34,6 +34,11 @@ EVENT_FIELDS = [
     "TR.IndexJLConstituentName",
     "TR.IndexJLConstituentituentChange",  # sic: the field is spelled this way
 ]
+#: An index's members on a past day (the chain and ``SDate``; one request a list). The events miss whole reviews (FTSE's
+#: of June 2026: none in all three lists; December's nearly so), which today's list and these date. Not always right
+#: either (checked 2026-12-27): ``.FTSE``'s repeats what the events miss, ``.MID``'s before 2019 lacks members.
+PAST_MEMBER_FIELDS = ["TR.IndexConstituentRIC"]
+PAST_MEMBER_COLUMN = "Constituent RIC"
 
 # ---------------------------------------------------------------- listings and their codes
 INSTRUMENT_FIELDS = [
@@ -97,10 +102,12 @@ HISTORY_COLUMNS = {
     "MID_PRICE": "close",  # an exchange rate's (currencies have no trades)
 }
 #: A refresh's few days by ``get_data`` instead: it costs one request a call where a history costs one per RIC
-#: (2026-10-30: 50 RICs over 13 days cost 1 request; closes and volumes equal TRDPRC_1 / ACVOL_UNS bar for bar, and
-#: retired RICs in the call did not fail it). Too large an answer for a build's 11-year windows.
+#: (2026-10-30: 50 RICs over 13 days cost 1 request, and retired RICs in the call did not fail it). Too large an answer
+#: for a build's 11-year windows. Its closes and volumes equal the histories' only until the share's next capital
+#: change: whatever ``Adjusted`` says, days before a split, a spin-off or a special dividend come adjusted for it. So a
+#: refresh takes them only where they equal the closes already stored (:func:`~.normalize.closes_agree`).
 DAILY_FIELDS = ["TR.PriceClose.date", "TR.PriceClose", "TR.Volume"]
-DAILY_PARAMS = {"Frq": "D", "Adjusted": 0}  # unadjusted, as the histories
+DAILY_PARAMS = {"Frq": "D", "Adjusted": 0}
 DAILY_COLUMNS = {"Date": "trade_date", "Price Close": "close", "Volume": "volume"}
 
 # ---------------------------------------------------------------- dividends and capital changes
@@ -365,7 +372,7 @@ FX_RICS = {
 #   2014-03-22 - for every share and level; ``get_data`` does not;
 # * ``TR.PriceClose`` and ``TR.Volume`` come back adjusted even with ``Adjusted=0`` (Reliance 2000-01-03: 21.43 against
 #   its official close of 251.7, the volume x8) - but after a line's last capital change they equal ``OFF_CLOSE`` /
-#   ``ACVOL_UNS`` bar for bar, so a refresh takes them only where they equal the closes already stored;
+#   ``ACVOL_UNS`` bar for bar (so do New York's and London's: :data:`DAILY_FIELDS`);
 # * an Indian ISIN changes at a face-value split while the RIC and the NSE symbol stay; ``TR.ISIN`` with its ``.date``
 #   over a range answers each ISIN and the day it took effect (Asian Paints INE021A01018 from 1998-08-04, INE021A01026
 #   from 2013-07-29; HDFC Bank three) - stored as dated codes. An ISIN given as the instrument answers its RIC, a

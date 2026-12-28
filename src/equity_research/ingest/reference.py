@@ -3,7 +3,8 @@
 These are our own definitions, not any vendor's: the S&P 1500 universe is the S&P 500 + MidCap 400 + SmallCap 600,
 the FTSE All-Share the FTSE 100 + 250 + SmallCap, India's 500 our top 100 + next 150 + next 250, and a stock is charged
 the costs of the segment it belongs to. Vendors supply the members (LSEG) and the levels; India's members are derived
-by our own rule (:data:`IN_RULE`, stored under the repository), as LSEG has no Indian index membership. An index's
+by our own rule (:data:`IN_RULE`, stored under the repository), as LSEG has no Indian index membership - and the Nifty
+500's are NSE's own (vendor ``nse``), tiered for costs by our rank (:data:`NSE_TIERS`). An index's
 level and a universe's benchmark are named by an identifier, so whichever vendor's listing carries that code is used.
 
     index_ids = write_reference(conn)        # idempotent; returns {index code: index_id}
@@ -106,6 +107,21 @@ INSMALL250_LEVEL = (("RIC", ".NISM250"),)
 #: Nifty 500 with dividends (from 1995); the price level beside it for comparisons.
 IN500_BENCHMARK = (("RIC", ".NIF500TRI"), ("RIC", ".NIFTY500"))
 INDIA = {"provider": "QuantResearch rule", "currency": "INR", "country": "IN"}
+#: The Nifty 500 as NSE Indices ran it, from NSE's own files (vendor ``nse``, ``pipelines.load_nse``) - a second India
+#: universe beside our rule's. Its cost tiers are not NSE's indices (its Midcap 150 and Smallcap 250 start in 2016):
+#: each month end its members are ranked by our free-float value, as :data:`IN_RULE` ranks (1-100 large, 101-250 mid,
+#: the rest small), and charged what our India 500 charges a company of that size (vendor ``repository``).
+NSE = {"provider": "NSE Indices", "currency": "INR", "country": "IN"}
+NSE_LARGE = Component("N500LARGE", "large", IN_LARGE.cost_bps, IN_LARGE.borrow_bps, 0)
+NSE_MID = Component("N500MID", "mid", IN_MID.cost_bps, IN_MID.borrow_bps, 1)
+NSE_SMALL = Component("N500SMALL", "small", IN_SMALL.cost_bps, IN_SMALL.borrow_bps, 2)
+#: ``(index code, members)`` of the tiers, from the largest; the last takes every member left
+NSE_TIERS: tuple[tuple[str, int | None], ...] = (("N500LARGE", 100), ("N500MID", 150), ("N500SMALL", None))
+NSE_INDEX = "NIFTY500"
+#: the Nifty 500's size (companies; NSE's list can hold a few more lines - a DVR share, a demerger's dummy, REITs -
+#: which we hold no listing for)
+NSE_SIZE = 500
+NSE_TIER_VERSION = "nifty500-tiers-v1"
 #: The rule India's indices are derived by (``ingest.membership.rank_segments``); ``RULE_VERSION`` names it in the raw
 #: zone's landed memberships - change it with the rule.
 IN_RULE = RankRule((("IN100", 100), ("INMID150", 150), ("INSMALL250", 250)))
@@ -121,6 +137,10 @@ INDEXES: tuple[IndexSpec, ...] = (
     IndexSpec("IN100", "India 100 (QuantResearch)", IN100_LEVEL, **INDIA),
     IndexSpec("INMID150", "India Midcap 150 (QuantResearch)", INMID150_LEVEL, **INDIA),
     IndexSpec("INSMALL250", "India Smallcap 250 (QuantResearch)", INSMALL250_LEVEL, **INDIA),
+    IndexSpec(NSE_INDEX, "Nifty 500 (NSE Indices)", IN500_BENCHMARK, **NSE),
+    IndexSpec("N500LARGE", "Nifty 500's largest 100 (QuantResearch rank)", IN100_LEVEL, **INDIA),
+    IndexSpec("N500MID", "Nifty 500's next 150 (QuantResearch rank)", INMID150_LEVEL, **INDIA),
+    IndexSpec("N500SMALL", "Nifty 500's rest (QuantResearch rank)", INSMALL250_LEVEL, **INDIA),
 )
 UNIVERSES: tuple[UniverseSpec, ...] = (
     UniverseSpec("SP500", "S&P 500", SP500_LEVEL, (LARGE,)),
@@ -135,6 +155,7 @@ UNIVERSES: tuple[UniverseSpec, ...] = (
     UniverseSpec("INMID", "India Midcap 150", INMID150_LEVEL, (IN_MID,), country="IN"),
     UniverseSpec("INSMALL", "India Smallcap 250", INSMALL250_LEVEL, (IN_SMALL,), country="IN"),
     UniverseSpec("IN500", "India 500", IN500_BENCHMARK, (IN_LARGE, IN_MID, IN_SMALL), country="IN"),
+    UniverseSpec("NIFTY500", "Nifty 500 (NSE)", IN500_BENCHMARK, (NSE_LARGE, NSE_MID, NSE_SMALL), country="IN"),
 )
 
 

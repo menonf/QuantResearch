@@ -8,6 +8,7 @@ first's (one filing under two CIKs). A second run fetches nothing again and meas
 from __future__ import annotations
 
 import gzip
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any, cast
@@ -96,6 +97,7 @@ class FakeSec:
 
     def __init__(self) -> None:
         self.calls: list[str] = []
+        self.script = b""  # the line the SEC's site adds to a page, another one each time
 
     def get(self, url: str, **_: Any) -> _Answer:
         import json  # noqa: PLC0415
@@ -113,7 +115,7 @@ class FakeSec:
             response = requests.Response()
             response.status_code = 404
             raise requests.HTTPError(f"404 {url}", response=response)
-        return _Answer(answers[url])
+        return _Answer(answers[url] + (self.script if url.endswith(".htm") else b""))
 
 
 @pytest.fixture(scope="module")
@@ -239,3 +241,98 @@ def test_raw_reports_are_edgars_bytes_compressed(loaded: Any, tmp_path: Path) ->
     assert len(path) == 2
     contents = {gzip.decompress((get_settings().raw_dir / p).read_bytes()) for p in path}
     assert contents == {_report("gain"), _report("loss")}
+
+
+def test_files_gone_from_the_raw_zone_are_fetched_again_only_to_be_read(loaded: Any) -> None:
+    """The database does not keep the SEC's files: handed over by itself, it fetches a report again only when a
+    company has one to measure, and measures the same.
+    """
+    from research_core.settings import get_settings  # noqa: PLC0415
+
+    engine, fake, *_ = loaded
+    measures = "SELECT issuer_id, filing_ref, section, measure, value FROM equity.text_measure ORDER BY 1, 2, 3, 4"
+    before = _frame(engine, measures)
+    client = cast(SecClient, fake)
+    shutil.rmtree(get_settings().raw_dir)
+    asked = len(fake.calls)
+    idle = pipe.load_sec_text(engine, client=client, since="2003-01-01", workers=1)
+    # every report is measured: the indexes are read afresh, no report is
+    assert [u for u in fake.calls[asked:] if u.endswith(".htm")] == [f"{BASE}/000100123000009/gone.htm"]
+    assert idle["annual_reports"] == {"landed": 0, "already": 2, "missing": 1}
+    with engine.begin() as c:
+        c.execute(sa.text("DELETE FROM equity.text_measure WHERE filing_ref = '0001001-24-000002'"))
+    again = pipe.load_sec_text(engine, client=client, since="2003-01-01", workers=1)
+    assert again["annual_reports"]["again"] == 2  # the report, and the year before it is compared with
+    pd.testing.assert_frame_equal(_frame(engine, measures), before)
+    batches = _frame(engine, f"SELECT batch_id FROM ingest.batch WHERE dataset = '{pipe.ANNUAL_DATASET}'")
+    assert len(batches) == 2  # the same documents: no batch more
+
+
+@pytest.mark.parametrize("company", ["Alpha Inc", "Gamma Inc"])
+def test_a_combined_report_gone_from_the_raw_zone_is_fetched_again_for_either_company(
+    loaded: Any, company: str
+) -> None:
+    """It is landed under one of its two companies' addresses: the other one's measures need the file just the same.
+
+    Pepco's reports, filed with Exelon's, stopped the load on 2026-12-27: looked for under Pepco's own address, their
+    files were not seen to be gone.
+    """
+    from research_core.settings import get_settings  # noqa: PLC0415
+
+    engine, fake, *_ = loaded
+    measures = "SELECT issuer_id, filing_ref, section, measure, value FROM equity.text_measure ORDER BY 1, 2, 3, 4"
+    before = _frame(engine, measures)
+    shutil.rmtree(get_settings().raw_dir)
+    with engine.begin() as c:
+        c.execute(
+            sa.text(
+                "DELETE t FROM equity.text_measure t JOIN core.issuer i ON i.issuer_id = t.issuer_id"
+                " WHERE t.filing_ref = '0001001-24-000002' AND i.name = :company"
+            ),
+            {"company": company},
+        )
+    again = pipe.load_sec_text(engine, client=cast(SecClient, fake), since="2003-01-01", workers=1)
+    assert again["annual_reports"]["again"] == {"Alpha Inc": 2, "Gamma Inc": 1}[company]
+    pd.testing.assert_frame_equal(_frame(engine, measures), before)
+
+
+def test_a_report_fetched_again_with_another_script_line_still_counts_as_measured(loaded: Any) -> None:
+    """Its bytes differ, so it is landed as a second batch, and its measures stay under the first: until 2026-12-27 the
+    check counted 3,776 such copies as never measured (6.7 %; at 10 % it stops the refresh).
+    """
+    from equity_research.quality.checks import by_name  # noqa: PLC0415
+    from research_core.data.quality import run_checks  # noqa: PLC0415
+    from research_core.settings import get_settings  # noqa: PLC0415
+
+    engine, fake, *_ = loaded
+    measures = "SELECT issuer_id, filing_ref, section, measure, value FROM equity.text_measure ORDER BY 1, 2, 3, 4"
+    before = _frame(engine, measures)
+    shutil.rmtree(get_settings().raw_dir)
+    fake.script = b'<script type="text/javascript" src="/COBax5/LxQXb"></script>'
+    with engine.begin() as c:
+        c.execute(sa.text("DELETE FROM equity.text_measure WHERE filing_ref = '0001001-24-000002'"))
+    again = pipe.load_sec_text(engine, client=cast(SecClient, fake), since="2003-01-01", workers=1)
+    assert again["annual_reports"]["again"] == 2
+    pd.testing.assert_frame_equal(_frame(engine, measures), before)  # the script is not text
+    batches = _frame(engine, f"SELECT batch_id FROM ingest.batch WHERE dataset = '{pipe.ANNUAL_DATASET}'")
+    assert len(batches) == 4
+    check = by_name("annual_reports_without_text_measures")
+    assert run_checks(engine, [check])[0].value == 0
+    with engine.begin() as c:  # a report nothing measures is still found
+        c.execute(sa.text("DELETE FROM equity.text_measure WHERE filing_ref = '0001001-24-000002'"))
+    assert run_checks(engine, [check])[0].value == 0.5
+
+
+def test_reports_fetched_again_for_their_tone_are_marked_read(loaded: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A report with no MD&A to score gets no row, so nothing else says it was read (2,024 of them on 2026-12-27)."""
+    from research_core.settings import get_settings  # noqa: PLC0415
+
+    engine, fake, *_ = loaded
+    pipe.load_sec_text(engine, client=cast(SecClient, fake), since="2003-01-01", workers=1)  # every report measured
+    shutil.rmtree(get_settings().raw_dir)
+    fake.script = b'<script type="text/javascript" src="/rHDPm5/Qtwj"></script>'
+    monkeypatch.setattr(pipe, "score_tone", lambda *_, **__: pd.DataFrame())  # FinBERT finds nothing to score
+    done = pipe.load_sec_text(engine, client=cast(SecClient, fake), since="2003-01-01", workers=1, tone=True)
+    assert done["annual_reports"]["again"] == 2 and done["measures"]["inserted"] == 0
+    left = _frame(engine, f"SELECT status FROM ingest.batch WHERE dataset = '{pipe.ANNUAL_DATASET}'")["status"]
+    assert set(left) == {"normalized"}

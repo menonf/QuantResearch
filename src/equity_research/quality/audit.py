@@ -27,8 +27,8 @@ from equity_research.data.schema import REVISION_LIVE_DAYS
 from equity_research.ingest.reference import IN_RULE, INDEXES
 from equity_research.preferences import vendor_preferences
 from equity_research.quality.checks import _MEMBER_DAYS_CTE, IN_EXCHANGES, PROVENANCED
-from research_core.data.db.schema import VENDORS
-from research_core.data.raw_store import sha256_file
+from research_core.data.db.schema import VENDORS, vendor_id
+from research_core.data.raw_store import FILE_ONLY_VENDORS, sha256_file
 from research_core.settings import get_settings
 
 #: the currencies of the indices' accounts, as an SQL list; an index level of India's
@@ -371,9 +371,9 @@ def _accounts(a: _Audit) -> None:
         "accounts",
         "SEC figures name a filing that exists",
         "SELECT COUNT(*) FROM equity.financial_fact f "
-        "WHERE f.vendor_id = 2 AND f.filing_ref IS NOT NULL AND NOT EXISTS "
-        "(SELECT 1 FROM equity.filing g WHERE g.issuer_id = f.issuer_id AND g.vendor_id = 2 AND g.filing_ref = "
-        "f.filing_ref)",
+        f"WHERE f.vendor_id = {vendor_id('sec')} AND f.filing_ref IS NOT NULL AND NOT EXISTS "
+        f"(SELECT 1 FROM equity.filing g WHERE g.issuer_id = f.issuer_id AND g.vendor_id = {vendor_id('sec')} "
+        "AND g.filing_ref = f.filing_ref)",
     )
 
 
@@ -424,7 +424,7 @@ def _fitness(a: _Audit) -> None:
             "shares": f"""(EXISTS (SELECT 1 FROM equity.share_count s WHERE s.listing_id = m.listing_id
                               AND s.as_of_date < d.day AND s.as_of_date >= DATEADD(day, -{SHARES_AGE_DAYS}, d.day))
                            OR EXISTS (SELECT 1 FROM equity.financial_fact f WHERE f.issuer_id = l.issuer_id
-                              AND f.vendor_id = 2 AND f.item IN ('shares_cover', 'shares_outstanding')
+                              AND f.vendor_id = {vendor_id("sec")} AND f.item IN ('shares_cover', 'shares_outstanding')
                               AND f.published_at < d.day AND f.published_at >= DATEADD(day, -{SHARES_AGE_DAYS},
                                   d.day)))""",
         }[kind]
@@ -560,11 +560,26 @@ def _lineage(a: _Audit, sample: int) -> None:
         a.none(
             "lineage", f"{table}: every row names its raw batch", f"SELECT COUNT(*) FROM {table} WHERE batch_id IS NULL"
         )
-    batches = a.q("SELECT batch_id, raw_path, checksum, status FROM ingest.batch")
+    batches = a.q("SELECT batch_id, raw_path, checksum, status, vendor_id FROM ingest.batch")
+    stored = {int(i) for (i,) in a.q("SELECT batch_id FROM ingest.raw_file")}
+    free = {vendor_id(v) for v in FILE_ONLY_VENDORS}  # downloaded again when needed, so their absence is no loss
 
     def files() -> tuple[object, bool, str]:
-        missing = [b for b in batches if b[3] != "superseded" and not (a.raw_dir / b[1]).exists()]
-        return f"{len(missing)} missing of {len(batches)}", not missing, ""
+        gone = [b for b in batches if b[3] != "superseded" and b[0] not in stored and not (a.raw_dir / b[1]).exists()]
+        lost = [b for b in gone if b[4] not in free]
+        note = f"{len(gone) - len(lost)} more can be downloaded again" if len(gone) > len(lost) else ""
+        return f"{len(lost)} missing of {len(batches)}", not lost, note
+
+    def kept() -> tuple[object, bool, str]:
+        out = [b for b in batches if b[3] != "superseded" and b[4] not in free and b[0] not in stored]
+        return f"{len(out)} not in the database", not out, "eqr store-raw" if out else ""
+
+    def contents() -> tuple[object, bool, str]:
+        bad = a.q(
+            "SELECT f.batch_id FROM ingest.raw_file f JOIN ingest.batch b ON b.batch_id = f.batch_id "
+            "WHERE CONVERT(char(64), HASHBYTES('SHA2_256', f.content), 2) <> UPPER(b.checksum)"
+        )
+        return len(bad), not bad, f"batches {[int(i) for (i,) in bad[:5]]}" if bad else ""
 
     def checksums() -> tuple[object, bool, str]:
         present = [b for b in batches if (a.raw_dir / b[1]).exists()]
@@ -581,7 +596,9 @@ def _lineage(a: _Audit, sample: int) -> None:
         ]
         return len(loose), not loose, ", ".join(str(p.relative_to(a.raw_dir)) for p in loose[:3])
 
-    a.rule("lineage", "every batch's raw file is in the raw zone", files)
+    a.rule("lineage", "every batch's raw file is in the raw zone or the database", files)
+    a.rule("lineage", "the database keeps the raw files that cannot be downloaded again", kept)
+    a.rule("lineage", "raw files in the database unchanged (sha256 of every one)", contents)
     a.rule("lineage", f"raw files unchanged (sha256 of {sample} sampled)", checksums)
     a.rule("lineage", "no raw file without its batch", orphans)
 
